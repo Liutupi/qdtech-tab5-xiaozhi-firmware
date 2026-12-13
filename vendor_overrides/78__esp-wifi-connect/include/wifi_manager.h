@@ -91,7 +91,7 @@ public:
 
     // ==================== Config AP Mode ====================
 
-    void StartConfigAp();  // Non-blocking, auto-stops station if active
+    bool StartConfigAp();  // True when the hotspot and configuration portal are available.
     void StopConfigAp();   // Non-blocking
 
     bool IsConfigMode() const;
@@ -126,6 +126,7 @@ private:
     bool station_active_ = false;
     bool config_mode_active_ = false;
 
+    std::mutex callback_mutex_;
     std::function<void(WifiEvent, const std::string&)> event_callback_;
     mutable std::string mac_address_;
 };

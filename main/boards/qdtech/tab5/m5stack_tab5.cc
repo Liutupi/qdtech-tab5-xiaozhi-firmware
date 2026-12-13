@@ -391,6 +391,8 @@ private:
     // Muse 电台 playback session (main task only): plays an episode's tracks in order.
     // Each track is resolved by the NAS (full-length NetEase URL) and played like a
     // daily-recommendation song; a natural end advances to the next track.
+    std::atomic<bool> nas_music_{false};
+    std::atomic<uint32_t> nas_ended_generation_{0};
     bool podcast_session_ = false;
     int podcast_episode_ = 0;
     int podcast_index_ = 0;
@@ -400,11 +402,132 @@ private:
     uint32_t podcast_generation_ = 0;
 
     void SetPodcastStatus(const char* line) {
-        if (display_)
-            static_cast<QdtechTab5Display*>(display_)->SetMusicInfo("NABO 电台", "", line);
+        if (display_) {
+            auto* screen = static_cast<QdtechTab5Display*>(display_);
+            if (!screen->SetPodcastSongRequestStatus(line))
+                screen->SetMusicInfo("点歌", "", line, true);
+        }
     }
 
-    void StartPodcastTrack(int index) {
+    void PlayLibrary(tab5_muse::LibraryItem item, tab5_muse::Inbox::LibraryCallback done) {
+        using Op = tab5_muse::LibraryOp;
+        EnsureNativeRadio();
+        uint32_t generation = 0;
+        ReplaceMusicSource([&] {
+            podcast_session_ = false;
+            ++podcast_request_seq_;
+            EndContinuousSession();
+            generation = music_request_generation_.load();
+        });
+        tab5_muse::LibraryQuery q{Op::Resolve};
+        q.id = item.id;
+        if (q.id.empty()) {
+            q.title = item.title;
+            q.artist = item.artist;
+            q.version = item.version;
+        }
+        auto& inbox = tab5_muse::Inbox::GetInstance();
+        inbox.RequestLibrary(std::move(q), [this, generation, done = std::move(done)](auto result) {
+            Application::GetInstance().Schedule([this, generation, done,
+                                                 result = std::move(result)]() mutable {
+                if (music_request_generation_.load() != generation)
+                    result.ok = false;
+                if (result.ok) {
+                    const auto& item = result.items.front();
+                    nas_music_.store(true);
+                    const auto started =
+                        StartMusicNow(generation, item.title, item.artist, result.url, "");
+                    result.ok = started.rfind("Music URL was NOT started", 0) != 0;
+                    if (result.ok) {
+                        RequestLocalLyrics(generation, item.title, item.artist, result.id);
+                    } else {
+                        nas_music_.store(false);
+                    }
+                }
+                done(std::move(result));
+            });
+        });
+    }
+
+    void RequestLocalLyrics(uint32_t generation, const std::string& title,
+                            const std::string& artist, const std::string& id) {
+        tab5_muse::LibraryQuery query{tab5_muse::LibraryOp::Lyrics};
+        query.id = id;
+        tab5_muse::Inbox::GetInstance().RequestLibrary(
+            std::move(query), [this, generation, title, artist](auto response) {
+                if (response.ok)
+                    Application::GetInstance().Schedule(
+                        [this, generation, title, artist, lrc = std::move(response.lrc)] {
+                            if (!lrc.empty()) {
+                                ApplyMusicLyricsForTrack(generation, title, artist, lrc);
+                            } else {
+                                std::lock_guard<std::mutex> guard(music_track_mutex_);
+                                if (music_request_generation_.load() == generation &&
+                                    music_track_.Accepts(generation, title, artist))
+                                    static_cast<QdtechTab5Display*>(display_)->SetMusicInfo(
+                                        "", "", "暂无歌词", true);
+                            }
+                        });
+            });
+    }
+
+    static const char* SongUnavailable(const tab5_muse::ResolvedTrack& track) {
+        switch (track.http_status) {
+            case 401:
+            case 403:
+                return "音乐服务未授权播放这首歌";
+            case 404:
+                return track.local_missing ? "NAS 未收录这首歌，在线也没有可播音源"
+                                           : "暂时没有可播音源，请重试";
+            case 429:
+                return "音乐服务请求过多，请稍后再点";
+            case 502:
+            case 503:
+            case 504:
+                return track.local_missing ? "NAS 未收录，在线音源暂不可用"
+                                           : "取歌服务暂不可用，请稍后再点";
+            default:
+                return "取歌失败，请再点一次重试";
+        }
+    }
+
+    // Keep the original playlist and its position while the user picks a version.
+    void ChooseSongVersion(const tab5_muse::ResolvedTrack& track,
+                           std::function<void(const tab5_muse::ResolvedTrack&)> done) {
+        if (!display_)
+            return;
+        const uint32_t generation = music_request_generation_.load();
+        const uint32_t seq = podcast_request_seq_;
+        static_cast<QdtechTab5Display*>(display_)->ChooseSongVersion(
+            track.title, track.artist, [this, seq, generation, track, done](const auto& item) {
+                if (seq != podcast_request_seq_ || generation != music_request_generation_.load())
+                    return;
+                tab5_muse::LibraryQuery q{tab5_muse::LibraryOp::Resolve};
+                q.id = item.id;
+                SetPodcastStatus("正在连接所选版本…");
+                tab5_muse::Inbox::GetInstance().RequestLibrary(
+                    std::move(q), [this, seq, generation, track, done](auto result) {
+                        auto chosen = track;
+                        chosen.error_code.clear();
+                        chosen.http_status = result.status;
+                        chosen.ok = result.ok && !result.items.empty();
+                        if (chosen.ok) {
+                            chosen.title = std::move(result.items.front().title);
+                            chosen.artist = std::move(result.items.front().artist);
+                            chosen.local_id = std::move(result.id);
+                            chosen.url = std::move(result.url);
+                        }
+                        Application::GetInstance().Schedule(
+                            [this, seq, generation, chosen = std::move(chosen), done] {
+                                if (seq == podcast_request_seq_ &&
+                                    generation == music_request_generation_.load())
+                                    done(chosen);
+                            });
+                    });
+            });
+    }
+
+    void StartPodcastTrack(int index, bool advancing = false) {
         if (!podcast_session_)
             return;
         if (index >= podcast_count_) {
@@ -424,16 +547,25 @@ private:
         SetPodcastStatus(line);
         ESP_LOGI("Tab5Podcast", "episode %d track %d/%d", podcast_episode_, index + 1,
                  podcast_count_);
+        const auto generation = music_request_generation_.load();
         tab5_muse::Inbox::GetInstance().ResolveTrack(
-            podcast_episode_, index, [this, seq](const tab5_muse::ResolvedTrack& track) {
-                Application::GetInstance().Schedule(
-                    [this, seq, track] { OnPodcastTrack(seq, track); });
+            podcast_episode_, index, [this, seq, generation, advancing](const auto& track) {
+                Application::GetInstance().Schedule([this, seq, generation, advancing, track] {
+                    if (generation == music_request_generation_.load())
+                        OnPodcastTrack(seq, advancing, track);
+                });
             });
     }
 
-    void OnPodcastTrack(uint32_t seq, const tab5_muse::ResolvedTrack& track) {
+    void OnPodcastTrack(uint32_t seq, bool advancing, const tab5_muse::ResolvedTrack& track) {
         if (!podcast_session_ || seq != podcast_request_seq_)
             return;  // stopped, or a newer tap replaced this request
+        if (track.error_code == "local_ambiguous") {
+            ChooseSongVersion(track, [this, seq, advancing](const auto& chosen) {
+                OnPodcastTrack(seq, advancing, chosen);
+            });
+            return;
+        }
         std::string result = "Music URL was NOT started: song unavailable.";
         if (track.ok) {
             if (auto* favorites = Tab5SongFavorites::Get()) {
@@ -451,24 +583,80 @@ private:
                     }
                 }
             }
-            result =
-                PlayMusicRequest(track.title, track.artist, track.url, "", track.song_id, false);
+            SetPodcastStatus(track.local_id.empty() ? "正在连接在线音源…" : "正在连接 NAS 原曲…");
+            result = PlayMusicRequest(track.title, track.artist, track.url, "", track.song_id,
+                                      false, track.local_id);
             if (display_ && result.rfind("Music URL was NOT started", 0) != 0)
                 static_cast<QdtechTab5Display*>(display_)->SetPodcastSongTrial(track.is_trial);
         }
         if (result.rfind("Music URL was NOT started", 0) == 0) {
             ESP_LOGW("Tab5Podcast", "track %d unavailable: %s", track.index + 1, result.c_str());
-            if (++podcast_misses_ >= 3 || podcast_index_ + 1 >= podcast_count_) {
+            if (advancing && track.http_status == 404 && ++podcast_misses_ < 3 &&
+                podcast_index_ + 1 < podcast_count_) {
+                StartPodcastTrack(podcast_index_ + 1, true);
+            } else {
                 podcast_session_ = false;
-                SetPodcastStatus("暂时找不到这些歌，请稍后再试");
-                return;
+                SetPodcastStatus(SongUnavailable(track));
             }
-            StartPodcastTrack(podcast_index_ + 1);  // skip a song NetEase cannot play
             return;
         }
         podcast_misses_ = 0;
         podcast_generation_ = music_request_generation_.load();
     }
+    void FinishNamedSong(uint32_t seq, uint32_t generation, const std::string& requested_title,
+                         const std::string& requested_artist,
+                         const tab5_muse::ResolvedTrack& track) {
+        if (seq != podcast_request_seq_ || generation != music_request_generation_.load())
+            return;
+        if (track.error_code == "local_ambiguous") {
+            ChooseSongVersion(track, [this, seq, generation, requested_title,
+                                      requested_artist](const auto& chosen) {
+                FinishNamedSong(seq, generation, requested_title, requested_artist, chosen);
+            });
+            return;
+        }
+        if (!track.ok) {
+            SetPodcastStatus(SongUnavailable(track));
+            return;
+        }
+        if (auto* favorites = Tab5SongFavorites::Get())
+            favorites->Remember(requested_title, requested_artist, track.song_id);
+        SetPodcastStatus(track.local_id.empty() ? "正在连接在线音源…" : "正在连接 NAS 原曲…");
+        const auto result = PlayMusicRequest(track.title, track.artist, track.url, "",
+                                             track.song_id, false, track.local_id);
+        if (result.rfind("Music URL was NOT started", 0) == 0)
+            SetPodcastStatus("未能开始播放，请再点一次");
+        else if (display_)
+            static_cast<QdtechTab5Display*>(display_)->SetPodcastSongTrial(track.is_trial);
+    }
+
+    bool RequestNamedSong(const std::string& title, const std::string& artist,
+                          const std::string& song_id = {}) {
+        if (!nabo_song_favorites::TextValid(title, 256, false) ||
+            !nabo_song_favorites::TextValid(artist, 192, true) ||
+            !nabo_song_favorites::IdValid(song_id))
+            return false;
+        Application::GetInstance().Schedule([this, title, artist, song_id] {
+            podcast_session_ = false;
+            const uint32_t seq = ++podcast_request_seq_;
+            ReplaceMusicSource([this] {
+                EndContinuousSession();
+                if (native_radio_ready_.load())
+                    radio_service_.Stop();
+            });
+            const auto generation = music_request_generation_.load();
+            SetPodcastStatus("正在查找歌曲…");
+            tab5_muse::Inbox::GetInstance().ResolveSong(
+                title, artist, song_id, [this, seq, generation, title, artist](const auto& track) {
+                    Application::GetInstance().Schedule(
+                        [this, seq, generation, title, artist, track] {
+                            FinishNamedSong(seq, generation, title, artist, track);
+                        });
+                });
+        });
+        return true;
+    }
+
     static constexpr const char* kMusicNextCommand = "继续播放下一首每日推荐";
     static constexpr int kMusicNextMaxAttempts = 3;
     static constexpr int64_t kMusicNextAnswerWaitUs = 40LL * 1000 * 1000;
@@ -559,6 +747,7 @@ private:
         // decoder task, and discard this event if Stop/Next or a new song won.
         Application::GetInstance().Schedule([this, stream_generation, generation, play_count] {
             bool next_podcast = false;
+            bool next_nas = false;
             {
                 std::lock_guard<std::mutex> guard(music_track_mutex_);
                 if (radio_service_.GetStreamGeneration() != stream_generation ||
@@ -567,7 +756,8 @@ private:
                     return;
                 // A Muse 电台 track that played to the end: continue with the episode.
                 next_podcast = podcast_session_ && generation == podcast_generation_;
-                if (!next_podcast) {
+                next_nas = nas_music_.load();
+                if (!next_podcast && !next_nas) {
                     if (!music_continuous_session_.load() || !music_continuous_.exchange(false))
                         return;
                     RequestNextSong(800);
@@ -575,7 +765,9 @@ private:
             }
             // StartPodcastTrack takes music_track_mutex_ itself.
             if (next_podcast)
-                StartPodcastTrack(podcast_index_ + 1);
+                StartPodcastTrack(podcast_index_ + 1, true);
+            else if (next_nas)
+                nas_ended_generation_.store(generation);
         });
     }
 
@@ -586,6 +778,7 @@ private:
     void ReplaceMusicSource(Action&& action) {
         std::lock_guard<std::mutex> guard(music_track_mutex_);
         ++music_request_generation_;
+        nas_music_.store(false);
         action();
     }
 
@@ -667,7 +860,9 @@ private:
         auto* display = static_cast<QdtechTab5Display*>(display_);
         music_track_.Begin(generation, title, artist);
         display->BeginMusicTrack(title.c_str(), artist.c_str(), url.c_str());
-        display->SetMusicInfo(title.c_str(), artist.c_str(), "正在连接音源…");
+        const bool keep_view = nas_music_.load();
+        display->SetMusicInfo(title.c_str(), artist.c_str(),
+                              keep_view ? "暂无歌词" : "正在连接音源…", keep_view);
         const auto result = radio_service_.PlayUrlFromTool(title, artist, url);
         if (result.rfind("Music URL was NOT started", 0) == 0) {
             music_track_.InvalidateIfCurrent(generation);
@@ -708,7 +903,8 @@ private:
 
     std::string PlayMusicRequest(const std::string& title_value, const std::string& artist,
                                  const std::string& url, const std::string& lyrics,
-                                 const std::string& song_id, bool continuous) {
+                                 const std::string& song_id, bool continuous,
+                                 const std::string& local_id = {}) {
         EnsureNativeRadio();
         const auto title = title_value.empty() ? std::string("Music URL") : title_value;
         if (url.rfind("http://", 0) != 0 && url.rfind("https://", 0) != 0)
@@ -716,6 +912,7 @@ private:
         uint32_t generation;
         {
             std::lock_guard<std::mutex> guard(music_track_mutex_);
+            nas_music_.store(false);
             NoteMusicPlayRequest(continuous);
             generation = ++music_request_generation_;
         }
@@ -725,6 +922,10 @@ private:
         auto result = StartMusicNow(generation, title, artist, url, "");
         if (result.rfind("Music URL was NOT started", 0) == 0)
             return result;
+        if (!local_id.empty()) {
+            RequestLocalLyrics(generation, title, artist, local_id);
+            return result;
+        }
         auto* request = new (std::nothrow)
             MusicLookupRequest{this, generation, title, artist, url, song_id};
         TaskHandle_t task = nullptr;
@@ -1185,14 +1386,29 @@ private:
             });
         mcp.AddUserOnlyTool(
             "self.ir.loopback",
-            "Transmit a probe frame while listening on the receiver; reports which LED polarity was heard.",
-            PropertyList(),
-            [](const PropertyList&) -> ReturnValue {
+            "Transmit a probe frame while listening on the receiver; reports which LED polarity "
+            "was heard.",
+            PropertyList(), [](const PropertyList&) -> ReturnValue {
                 const auto cfg = ir::Store::GetInstance().GetConfig();
                 const bool high = IrService::GetInstance().LoopbackHeard(cfg.tx_gpio, cfg.rx_gpio, true);
                 const bool low = !high && IrService::GetInstance().LoopbackHeard(cfg.tx_gpio, cfg.rx_gpio, false);
                 return std::string("{\"active_high_heard\":") + (high ? "true" : "false") +
                        ",\"active_low_heard\":" + (low ? "true" : "false") + "}";
+            });
+        mcp.AddTool(
+            "self.music.play_song",
+            "Play a specific song by title and optional artist on Tab5. Use this immediately "
+            "for a named song request (点歌), including songs in the user's NAS library. "
+            "The device resolves a fresh source and displays any version choices or errors. "
+            "No music URL is needed.",
+            PropertyList({Property("title", kPropertyTypeString),
+                          Property("artist", kPropertyTypeString, std::string(""))}),
+            [this](const PropertyList& p) -> ReturnValue {
+                const auto title = p["title"].value<std::string>();
+                const auto artist = p["artist"].value<std::string>();
+                return RequestNamedSong(title, artist)
+                           ? std::string("Song lookup queued on Tab5. Await device playback.")
+                           : std::string("A valid song title and optional artist are required.");
             });
         mcp.AddTool(
             "self.music.play_url",
@@ -2327,11 +2543,27 @@ public:
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
                 auto* self = static_cast<QdtechTab5Board*>(arg);
 #endif
-                // Let ESP-Hosted finish claiming the shared SDMMC host first.
+                // The C6 and the SD card share one host clock. Avoid the
+                // 400 kHz card probe during Wi-Fi association. Bound the wait
+                // on this worker so offline startup can still use the card.
                 vTaskDelay(pdMS_TO_TICKS(800));
-                if (!Tab5SdReady()) {
-                    Tab5SdMountAndRegisterFs();
+                for (int i = 0; i < 80; ++i) {
+                    auto& wifi = WifiManager::GetInstance();
+                    if (wifi.IsConnected() || wifi.IsConfigMode())
+                        break;
+                    vTaskDelay(pdMS_TO_TICKS(100));
                 }
+                // A card that was slow to initialise used to stay invisible until reboot.
+                constexpr TickType_t retry_delays[] = {0, 900, 1800, 3600};
+                for (auto delay : retry_delays) {
+                    if (Tab5SdReady())
+                        break;
+                    if (delay)
+                        vTaskDelay(pdMS_TO_TICKS(delay));
+                    Tab5SdMountAndRegisterFs(delay != 0);
+                }
+                if (!Tab5SdReady())
+                    ESP_LOGW(TAG, "SD still unavailable after startup retries; using static animations");
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
                 if (self->display_ && Tab5SdReady()) {
                     // lv_binfont_create touches LVGL heap — hold the port lock.
@@ -2407,6 +2639,14 @@ public:
             actions.start_radio = [this] { EnsureNativeRadio(); };
             actions.radio_play_requested = [this] { return radio_service_.IsPlayRequested(); };
             actions.radio_is_paused = [this] { return radio_service_.IsPaused(); };
+            actions.nas_music = [this] { return nas_music_.load(); };
+            actions.library_ended = [this] {
+                const uint32_t event = nas_ended_generation_.exchange(0);
+                return event != 0 && nas_music_.load() && event == music_request_generation_.load();
+            };
+            actions.library_play = [this](auto item, auto done) {
+                PlayLibrary(std::move(item), std::move(done));
+            };
             actions.radio_play_pause = [this] {
                 EnsureNativeRadio();
                 if (radio_service_.IsPlayRequested()) {
@@ -2586,48 +2826,7 @@ public:
             actions.podcast_favorite_play = [this](const std::string& title,
                                                    const std::string& artist,
                                                    const std::string& song_id) {
-                if (!nabo_song_favorites::TextValid(title, 256, false) ||
-                    !nabo_song_favorites::TextValid(artist, 192, true) ||
-                    !nabo_song_favorites::IdValid(song_id))
-                    return false;
-                Application::GetInstance().Schedule([this, title, artist, song_id] {
-                    podcast_session_ = false;
-                    const uint32_t sequence = ++podcast_request_seq_;
-                    ReplaceMusicSource([this] {
-                        EndContinuousSession();
-                        if (native_radio_ready_.load())
-                            radio_service_.Stop();
-                    });
-                    const uint32_t generation = music_request_generation_.load();
-                    SetPodcastStatus("正在获取收藏歌曲…");
-                    tab5_muse::Inbox::GetInstance().ResolveSong(
-                        title, artist, song_id,
-                        [this, sequence, generation, title,
-                         artist](const tab5_muse::ResolvedTrack& track) {
-                            Application::GetInstance().Schedule([this, sequence, generation, track,
-                                                                 title, artist] {
-                                if (sequence != podcast_request_seq_ ||
-                                    generation != music_request_generation_.load())
-                                    return;
-                                if (!track.ok) {
-                                    SetPodcastStatus(track.http_status == 404
-                                                         ? "暂不可播"
-                                                         : "获取失败，请稍后重试");
-                                    return;
-                                }
-                                if (auto* favorites = Tab5SongFavorites::Get())
-                                    favorites->Remember(title, artist, track.song_id);
-                                const auto result = PlayMusicRequest(
-                                    track.title, track.artist, track.url, "", track.song_id, false);
-                                if (result.rfind("Music URL was NOT started", 0) == 0)
-                                    SetPodcastStatus("暂不可播");
-                                else if (display_)
-                                    static_cast<QdtechTab5Display*>(display_)->SetPodcastSongTrial(
-                                        track.is_trial);
-                            });
-                        });
-                });
-                return true;
+                return RequestNamedSong(title, artist, song_id);
             };
             actions.muse_refresh = [] { tab5_muse::Inbox::GetInstance().RequestRefresh(); };
             actions.muse_opened = [] { tab5_muse::Inbox::GetInstance().MarkAllSeen(); };

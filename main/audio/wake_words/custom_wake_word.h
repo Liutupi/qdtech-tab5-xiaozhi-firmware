@@ -8,6 +8,7 @@
 #include <freertos/task.h>
 #include <model_path.h>
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -77,7 +78,12 @@ private:
     static constexpr size_t kHistorySamples = kSampleRate * 2;
     static constexpr size_t kVadHistorySamples = kSampleRate / 2;
     static constexpr size_t kSilenceSamples = kSampleRate * 3 / 4;
-    static constexpr size_t kWindowSamples = kSampleRate * 8;
+    // Rotate before MultiNet's internal command deadline, including pre-roll.
+    size_t WindowSamples() const {
+        const size_t ms = duration_ > 250 && duration_ <= 3000 ? duration_ : 3000;
+        const size_t limit = (ms - 150) * (kSampleRate / 1000);
+        return std::max(chunk_samples_, limit / chunk_samples_ * chunk_samples_);
+    }
 
     TaskHandle_t wake_word_encode_task_ = nullptr;
     StaticTask_t* wake_word_encode_task_buffer_ = nullptr;

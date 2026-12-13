@@ -102,6 +102,17 @@ void Tab5NativeApps::BuildRadio() {
 
     Label(radio_page_, "NABO FM", &qd_font_lxgw_28, kAmber, 24, 12, 150);
     Label(radio_page_, "网络电台", &qd_font_cjk_28, kMuted, 162, 14, 140);
+    auto* nas = Pad(
+        radio_page_, 315, 8, 185, 50, kChip, 25,
+        [](lv_event_t* event) {
+            auto* self = static_cast<Tab5NativeApps*>(lv_event_get_user_data(event));
+            lv_anim_delete(self, nullptr);
+            self->dial_gliding_ = false;
+            self->tune_due_ms_ = 0;
+            self->OpenLibrary();
+        },
+        this);
+    Glyph(nas, "NAS 曲库", &qd_font_cjk_28, kText);
     // Voice status (聆听中 / 回应中 / last utterance) in the status bar.
     radio_voice_ = Label(radio_page_, "", &qd_font_cjk_28, kVoice, 520, 12, 548);
     lv_obj_set_height(radio_voice_, 40);
@@ -343,7 +354,8 @@ void Tab5NativeApps::SetMusicLyricLine(const char* line) {
         return;
     }
     SetLabelTextIfChanged(radio_strip_tag_, "歌词");
-    SetLabelTextIfChanged(radio_lyric_, line && *line ? line : "等待歌词");
+    const bool nas = actions_.nas_music && actions_.nas_music();
+    SetLabelTextIfChanged(radio_lyric_, line && *line ? line : (nas ? "暂无歌词" : "等待歌词"));
 }
 
 void Tab5NativeApps::SetMusicLyricsWindow(const char* title, const char* artist, const char*,
@@ -351,12 +363,20 @@ void Tab5NativeApps::SetMusicLyricsWindow(const char* title, const char* artist,
     // Both timed LRC and untimed music updates reach the daily-program hero.
     // Retain the latest line while hidden so reopening starts with current text.
     SetPodcastNowPlaying(title, artist, current);
+    if (library_lyric_ && actions_.nas_music && actions_.nas_music()) {
+        if (title && *title) {
+            SetLabelTextIfChanged(library_now_, title);
+            SetLabelTextIfChanged(library_artist_, artist);
+        }
+        SetLabelTextIfChanged(library_lyric_, current && *current ? current : "暂无歌词");
+    }
     if (IsRadioVisible())
         SyncRadioTextFont();
     if (title && *title) {
         radio_song_ = true;
         SetLabelTextIfChanged(radio_station_, title);
-        std::string eyebrow = "点歌";
+        const bool nas = actions_.nas_music && actions_.nas_music();
+        std::string eyebrow = nas ? "NAS 曲库" : "点歌";
         if (artist && *artist)
             eyebrow += std::string(" · ") + artist;
         SetLabelTextIfChanged(radio_eyebrow_, eyebrow.c_str());
@@ -533,6 +553,10 @@ void Tab5NativeApps::GlideDial(int target) {
 }
 
 void Tab5NativeApps::StepStation(int delta) {
+    if (LibraryTransportActive()) {
+        StepLibrary(delta);
+        return;
+    }
     if (radio_band_ < 0)
         return;
     int band = radio_band_;
@@ -596,6 +620,12 @@ void Tab5NativeApps::FollowCurrentStation() {
 }
 
 void Tab5NativeApps::RefreshTuner() {
+    if (LibraryTransportActive()) {
+        SetLabelTextIfChanged(radio_prev_name_, "上一首");
+        SetLabelTextIfChanged(radio_next_name_, "下一首");
+        SetLabelTextIfChanged(radio_count_, "NAS");
+        return;
+    }
     if (radio_band_ < 0 || !radio_dial_)
         return;
     const auto& stations = radio_band_list_[radio_band_].stations;
@@ -719,6 +749,11 @@ void Tab5NativeApps::SetRadioState(const char* station, const char* state, const
     if (color != radio_state_color_) {
         radio_state_color_ = color;
         lv_obj_set_style_text_color(radio_state_, lv_color_hex(color), 0);
+    }
+    const bool nas_transport = LibraryTransportActive();
+    if (radio_nas_transport_ != nas_transport) {
+        radio_nas_transport_ = nas_transport;
+        RefreshTuner();
     }
     radio_playing_ = state && std::strcmp(state, "Playing") == 0;
     radio_paused_ = actions_.radio_is_paused && actions_.radio_is_paused();

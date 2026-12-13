@@ -110,11 +110,11 @@ int main(int argc, char** argv) {
         assert(f.model.calls == calls);
     } else if (scenario == "continuous") {
         for (int i = 0; i < 120; ++i) f.feed(16000, true, 9);
-        assert(f.model.max_frames <= 250); // never more than eight seconds
+        assert(f.model.max_frames <= 89); // 2.848 s, below the model timeout
         assert(f.word.windows_total_ > 15);
         assert(f.word.input_buffer_.capacity() == 512);
     } else if (scenario == "boundary") {
-        f.feed(126976, true); // 7.936s, just before the forced boundary
+        f.feed((89 - 2) * 512, true); // two frames before rotation
         f.feed(512, true, 301);
         f.feed(512, true, 302);
         assert(f.wakes == 0);
@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
     } else if (scenario == "timeout") {
         f.model.next_state = ESP_MN_STATE_TIMEOUT;
         f.feed(1024, true);
-        assert(f.model.cleans == 4); // initial, speech start, two timeouts
+        assert(f.model.cleans == 2); // exactly one clean per dirty session
         assert(f.wakes == 0);
     } else if (scenario == "stereo") {
         f.codec.channels = 2;

@@ -31,7 +31,7 @@ void Step(size_t* have, size_t capacity, size_t produced, size_t* played, bool* 
         *fill_elapsed += dt;
         const auto action = DecideFill(FillConfigFor(plan, *kind, capacity),
                                         {*have, *fill_elapsed, reader, cancel});
-        if (action == FillAction::Cancelled) {
+        if (action == FillAction::Cancelled || action == FillAction::RetrySource) {
             *cancelled = true;
             *filling = false;
             return;
@@ -74,6 +74,15 @@ int main() {
     assert(std::strcmp(AudioConnectionHeader("https://cdn.example/live.mp3"), "close") == 0);
     assert(!IsRelayStreamRequest("https://cdn.example/live.mp3"));
 
+    assert(PreferDirectLive("https://lhttp.qtfm.cn/live/4848/64k.mp3", false));
+    assert(PreferDirectLive("https://lhttp-hw.qtfm.cn/live/1262/64k.mp3", false));
+    assert(!PreferDirectLive("https://lhttp.qtfm.cn/live/4848/64k.mp3", true));
+    assert(!PreferDirectLive("http://lhttp.qtfm.cn/live/4848/64k.mp3", false));
+    assert(!PreferDirectLive("https://lhttp.qtfm.cn.example/live/4848/64k.mp3", false));
+    assert(!PreferDirectLive("https://lhttp.qtfm.cn/live/../64k.mp3", false));
+    assert(!PreferDirectLive("https://lhttp.qtfm.cn/live/4848/64k.mp3?x=1", false));
+    assert(!PreferDirectLive("https://lhttp.qtfm.cn/live/4848/128k.mp3", false));
+
     assert(ChooseAudioPath(true, true, true) == AudioPath::Lan);
     assert(LanFailureFallsBackToTunnel(true, true, true));
     assert(ChooseAudioPath(true, true, false) == AudioPath::Tunnel);
@@ -104,13 +113,36 @@ int main() {
 
     const auto start = FillConfigFor(live, FillKind::Start, 128 * 1024);
     assert(DecideFill(start, {36 * 1024, 7 * 1000000, true, false}) == FillAction::Wait);
-    assert(DecideFill(start, {36 * 1024, 8 * 1000000, true, false}) == FillAction::ResumeBelowTarget);
-    assert(DecideFill(start, {48 * 1024, 1000000, true, false}) == FillAction::ResumeAtTarget);
+    assert(DecideFill(start, {36 * 1024, 8 * 1000000, true, false}) == FillAction::Wait);
+    // The failed live connection delivered only 8192 bytes in 12 seconds.
+    assert(DecideFill(start, {8192, 12000000, true, false}) == FillAction::Wait);
+    assert(DecideFill(start, {8192, 13000000, true, false}) == FillAction::RetrySource);
+    assert(DecideFill(start, {8192, 12000000, false, false}) == FillAction::RetrySource);
+    assert(DecideFill(start, {8192, 13000000, true, false, true}) == FillAction::RetrySource);
+    assert(DecideFill(start, {32768, 13000000, true, false, true}) == FillAction::Wait);
+    assert(DecideFill(start, {32768, 19000000, true, false, true}) == FillAction::RetrySource);
+    assert(DecideFill(start, {48 * 1024, 9000000, true, false}) == FillAction::ResumeBelowTarget);
+    assert(DecideFill(start, {64 * 1024, 1000000, true, false}) == FillAction::ResumeAtTarget);
     const auto rebuffer = FillConfigFor(live, FillKind::Rebuffer, 128 * 1024);
     assert(DecideFill(rebuffer, {1902, 6 * 1000000, true, false}) == FillAction::Wait);
-    assert(DecideFill(rebuffer, {1902, 10 * 1000000, true, false}) == FillAction::ResumeBelowTarget);
-    assert(DecideFill(rebuffer, {0, 1000, false, false}) == FillAction::Cancelled);
-    assert(DecideFill(rebuffer, {20 * 1024, 1000, false, false}) == FillAction::ResumeBelowTarget);
+    // The device reached this deadline with 5936 bytes and no new data.
+    assert(DecideFill(rebuffer, {5936, 9999999, true, false}) == FillAction::Wait);
+    assert(DecideFill(rebuffer, {5936, 11000000, true, false}) == FillAction::RetrySource);
+    assert(DecideFill(rebuffer, {0, 1000, false, false}) == FillAction::RetrySource);
+    assert(DecideFill(rebuffer, {48 * 1024, 1000, true, false}) == FillAction::ResumeAtTarget);
+    const auto file_rebuffer = FillConfigFor(file, FillKind::Rebuffer, 192 * 1024);
+    assert(DecideFill(file_rebuffer, {7962, 10000000, true, false}) == FillAction::RetrySource);
+    assert(DecideFill(file_rebuffer, {19937, 9560000, true, false}) == FillAction::Wait);
+    assert(DecideFill(file_rebuffer, {19937, 10000000, true, false}) == FillAction::RetrySource);
+    assert(DecideFill(file_rebuffer, {40688, 10000000, true, false, true}) ==
+           FillAction::ResumeBelowTarget);
+    assert(DecideFill(file_rebuffer, {40688, 10000000, true, false, false}) ==
+           FillAction::RetrySource);
+    assert(DecideFill(file_rebuffer, {25000, 10000000, true, false, true}) ==
+           FillAction::RetrySource);
+    assert(DecideFill(file_rebuffer, {48 * 1024, 1000000, true, false}) == FillAction::ResumeAtTarget);
+    assert(DecideFill(file_rebuffer, {7962, 1000000, false, false}) == FillAction::ResumeBelowTarget);
+    assert(DecideFill(rebuffer, {20 * 1024, 1000, false, false}) == FillAction::RetrySource);
     assert(DecideFill(start, {80 * 1024, 0, true, true}) == FillAction::Cancelled);
     const auto tight = FillConfigFor(live, FillKind::Start, 40 * 1024);
     assert(tight.target <= 30 * 1024);
@@ -136,10 +168,10 @@ int main() {
     kind = FillKind::Start;
     elapsed = 0;
     underruns = 0;
-    for (int i = 0; i < 400; ++i)
-        Step(&have, 128 * 1024, 240, &played, &filling, &kind, &elapsed, &underruns, &cancelled,
-             live, 1200, true, false, 100000);
-    assert(underruns >= 2 && played > 0 && played < 200000);
+    for (int i = 0; i < 400 && !cancelled; ++i)
+        Step(&have, 128 * 1024, i < 50 ? 1200 : 0, &played, &filling, &kind, &elapsed, &underruns,
+             &cancelled, live, 1200, true, false, 100000);
+    assert(cancelled && underruns == 1 && played > 0 && played < 200000);
 
     have = 0;
     filling = true;

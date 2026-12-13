@@ -41,7 +41,7 @@ struct QdtechTab5Display {
         title = next_title; artist = next_artist; active = true;
         line.clear(); lyrics.clear();
     }
-    void SetMusicInfo(const char* next_title, const char* next_artist, const char* next_line) {
+    void SetMusicInfo(const char* next_title, const char* next_artist, const char* next_line, bool = false) {
         if (block_connect && std::string(next_line) == "正在连接音源…") {
             std::unique_lock<std::mutex> lock(wait_mutex);
             connect_entered = true;
@@ -77,6 +77,7 @@ public:
     QdtechTab5Display* display_ = &screen;
     FakeRadioService radio_service_;
     std::atomic<uint32_t> music_request_generation_{0};
+    std::atomic<bool> nas_music_{false};
     std::mutex music_track_mutex_;
     tab5_music_track_gate::CurrentTrack music_track_;
 ''' + replacement + methods + r'''

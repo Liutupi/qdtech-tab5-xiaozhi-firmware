@@ -204,7 +204,10 @@ void CustomWakeWord::FeedMono(const int16_t* data, size_t samples, bool speech) 
 }
 
 void CustomWakeWord::ResetDetection() {
-    multinet_->clean(multinet_model_data_);
+    // Only the feed owner touches the model. Do not clean an already
+    // empty decoder again at the next VAD edge or following a timeout.
+    if (session_samples_ != 0)
+        multinet_->clean(multinet_model_data_);
     input_buffer_.clear();
     session_active_ = false;
     session_samples_ = 0;
@@ -213,16 +216,19 @@ void CustomWakeWord::ResetDetection() {
 
 bool CustomWakeWord::BeginDetection() {
     const bool continuing = session_active_;
+    const auto trailing_silence = silence_samples_;
     ResetDetection();
+    if (continuing)
+        silence_samples_ = trailing_silence;
     session_active_ = true;
     ++windows_total_;
     // Replay the preceding audio so VAD latency and a window boundary cannot
     // discard the beginning of "ni hao Nabo". The history is fixed-size PSRAM.
     const size_t history_samples = recognition_history_.Size();
-    // VAD only needs its short look-back; replay two seconds at a forced window
-    // boundary. Avoid making the AFE fetch consumer catch up on idle audio.
-    const size_t replay_samples =
-        continuing ? history_samples : std::min(history_samples, kVadHistorySamples);
+    // Keep overlap under half a window. An unbounded replay burst
+    // starves AFE fetch and can itself span another command timeout.
+    const size_t overlap = continuing ? kSampleRate : kVadHistorySamples;
+    const size_t replay_samples = std::min({history_samples, overlap, WindowSamples() / 2});
     for (size_t offset = history_samples - replay_samples; offset < history_samples && running_;) {
         const size_t count =
             recognition_history_.Read(offset, history_chunk_.data(), chunk_samples_);
@@ -269,6 +275,7 @@ bool CustomWakeWord::DetectBufferedChunk() {
     }
     if (state == ESP_MN_STATE_DETECTED || state == ESP_MN_STATE_TIMEOUT) {
         multinet_->clean(multinet_model_data_);
+        session_samples_ = 0;
     }
     return detected;
 }
@@ -299,7 +306,7 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono,
     input_samples_total_ += (samples + channels - 1) / channels;
     for (size_t offset = 0; offset < samples && running_;) {
         if (input_buffer_.empty() && ((!session_active_ && speech) ||
-                                      (session_active_ && session_samples_ >= kWindowSamples))) {
+                                      (session_active_ && session_samples_ >= WindowSamples()))) {
             if (BeginDetection()) {
                 detected = true;
                 break;

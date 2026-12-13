@@ -93,7 +93,7 @@ void Tab5PodcastPage::Build() {
         lv_obj_add_event_cb(pad, callback, LV_EVENT_CLICKED, data);
         return label;
     };
-    button(
+    back_label_ = button(
         root_, 1088, 8, 168, 50, kChip, "返回应用", kText,
         [](lv_event_t* event) {
             auto* page = static_cast<Tab5PodcastPage*>(lv_event_get_user_data(event));
@@ -189,6 +189,38 @@ void Tab5PodcastPage::Build() {
         lv_obj_align(label, LV_ALIGN_CENTER, 18, 0);
     }
 
+    auto nas_button = [&](int x, int w, const char* title, uint32_t fill, uint32_t color,
+                          lv_event_cb_t click, int index) {
+        auto* label = button(root_, x, 638, w, 58, fill, title, color, click, this);
+        nas_buttons_[index] = lv_obj_get_parent(label);
+        lv_obj_add_flag(nas_buttons_[index], LV_OBJ_FLAG_HIDDEN);
+        return label;
+    };
+    nas_button(
+        kColX, 192, "上一首", kChip, kText,
+        [](lv_event_t* e) {
+            auto* page = static_cast<Tab5PodcastPage*>(lv_event_get_user_data(e));
+            if (page->callbacks_.step_nas)
+                page->callbacks_.step_nas(-1);
+        },
+        0);
+    nas_toggle_ = nas_button(
+        kColX + 208, 224, "播放", kAmber, kPage,
+        [](lv_event_t* e) {
+            auto* page = static_cast<Tab5PodcastPage*>(lv_event_get_user_data(e));
+            if (page->callbacks_.toggle_nas)
+                page->callbacks_.toggle_nas();
+        },
+        1);
+    nas_button(
+        kColX + 448, 192, "下一首", kChip, kText,
+        [](lv_event_t* e) {
+            auto* page = static_cast<Tab5PodcastPage*>(lv_event_get_user_data(e));
+            if (page->callbacks_.step_nas)
+                page->callbacks_.step_nas(1);
+        },
+        2);
+
     lv_obj_add_event_cb(
         script_box_,
         [](lv_event_t* event) {
@@ -236,26 +268,54 @@ void Tab5PodcastPage::Show() {
     lv_obj_add_flag(root_, LV_OBJ_FLAG_CLICKABLE);
 }
 
-void Tab5PodcastPage::Refresh() {
-    if (refreshing_ || !callbacks_.refresh)
+void Tab5PodcastPage::Refresh(bool entering) {
+    using tab5_podcast::RefreshState;
+    if (!callbacks_.refresh || !callbacks_.refresh_progress)
         return;
-    refreshing_ = true;
+    if (!entering && refresh_request_id_ && refresh_state_ != RefreshState::Retrying &&
+        uint32_t(lv_tick_get() - refresh_started_) < 15000)
+        return;
+    refresh_request_id_ = callbacks_.refresh();
     refresh_started_ = lv_tick_get();
-    lv_label_set_text(refresh_label_, "刷新中…");
-    callbacks_.refresh();
+    refresh_state_ = RefreshState::Queued;
+    lv_label_set_text(refresh_label_, refresh_request_id_ ? "等待刷新" : "点按重试");
+    if (!refresh_request_id_ && !playing_)
+        SetStatus("节目服务尚未就绪，可点按重试", kError);
 }
 
-void Tab5PodcastPage::SetRefreshResult(bool ok, uint32_t poll_count) {
-    if (poll_count == last_poll_count_)
+void Tab5PodcastPage::UpdateRefresh() {
+    if (!refresh_request_id_)
         return;
-    last_poll_count_ = poll_count;
-    if (!refreshing_)
+    using tab5_podcast::RefreshState;
+    const auto progress = callbacks_.refresh_progress();
+    if (progress.request_id != refresh_request_id_ || progress.state == refresh_state_)
         return;
-    refreshing_ = false;
-    lv_label_set_text(refresh_label_, ok ? "刷新完成" : "刷新失败");
-    if (!playing_)
-        SetStatus(ok ? "已获取最新节目" : "刷新失败，保留上次内容，可点按重试",
-                  ok ? kMuted : kError);
+    refresh_state_ = progress.state;
+    switch (refresh_state_) {
+        case RefreshState::Queued:
+            break;
+        case RefreshState::WaitingForPlayback:
+            lv_label_set_text(refresh_label_, "播放后刷新");
+            break;
+        case RefreshState::WaitingForMemory:
+            lv_label_set_text(refresh_label_, "等待可用内存");
+            break;
+        case RefreshState::Fetching:
+            lv_label_set_text(refresh_label_, "刷新中…");
+            break;
+        case RefreshState::Retrying:
+            lv_label_set_text(refresh_label_, "自动重试中");
+            if (!playing_)
+                SetStatus("节目列表暂未更新，稍后自动重试，也可点按刷新", kMuted);
+            break;
+        case RefreshState::Complete:
+            SetEpisodes(progress.episodes);
+            lv_label_set_text(refresh_label_, "刷新完成");
+            if (!playing_)
+                SetStatus("已获取最新节目", kMuted);
+            refresh_request_id_ = 0;
+            break;
+    }
 }
 
 void Tab5PodcastPage::Hide() { lv_obj_add_flag(root_, LV_OBJ_FLAG_HIDDEN); }
@@ -600,6 +660,8 @@ void Tab5PodcastPage::PlayFavorite(size_t index) {
     SetStatus(ok ? "正在获取收藏歌曲…" : "收藏歌曲暂时无法播放", ok ? kAmber : kError);
 }
 
+void Tab5PodcastPage::SetSongRequestStatus(const char* message) { SetStatus(message, kAmber); }
+
 void Tab5PodcastPage::SetStatus(const char* text, uint32_t color) {
     lv_label_set_text(status_, text);
     lv_obj_set_style_text_color(status_, lv_color_hex(color), 0);
@@ -684,13 +746,41 @@ void Tab5PodcastPage::PlayTrack(size_t index) {
         now_line_.clear();
         UpdatePlayLabels();
     }
-    const std::string text = ok ? "正在从网易云获取《" + tab5_podcast::DisplayText(t.title) +
-                                      "》，之后按歌单顺序播放…"
-                                : std::string("暂时无法播放，稍后再试");
+    const std::string text =
+        ok ? "正在查找《" + tab5_podcast::DisplayText(t.title) + "》，之后按歌单顺序播放…"
+           : std::string("暂时无法播放，稍后再试");
     SetStatus(text.c_str(), ok ? kAmber : kError);
 }
 
+void Tab5PodcastPage::SetNasTransport(bool active) {
+    if (nas_transport_ == active)
+        return;
+    nas_transport_ = active;
+    lv_label_set_text(back_label_, active ? "返回歌库" : "返回应用");
+    transport_mode_ = -1;
+    for (auto* button : nas_buttons_) {
+        if (active)
+            lv_obj_remove_flag(button, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+    }
+    for (auto* button : {play_button_, songs_button_}) {
+        if (active)
+            lv_obj_add_flag(button, LV_OBJ_FLAG_HIDDEN);
+        else
+            lv_obj_remove_flag(button, LV_OBJ_FLAG_HIDDEN);
+    }
+    UpdateTransport();
+    UpdateHero();
+}
+
 void Tab5PodcastPage::UpdateTransport() {
+    if (nas_transport_) {
+        const char* label = paused_ ? "继续" : (requested_ || playing_) ? "暂停" : "播放";
+        if (std::strcmp(lv_label_get_text(nas_toggle_), label) != 0)
+            lv_label_set_text(nas_toggle_, label);
+        return;
+    }
     const bool songs =
         playback_kind_ == PlaybackKind::Songs || playback_kind_ == PlaybackKind::Favorites;
     const bool active =
@@ -720,7 +810,8 @@ void Tab5PodcastPage::UpdateTransport() {
 }
 
 void Tab5PodcastPage::UpdateHero() {
-    const bool song = playback_kind_ != PlaybackKind::Podcast && !now_title_.empty();
+    const bool song =
+        (nas_transport_ || playback_kind_ != PlaybackKind::Podcast) && !now_title_.empty();
     if (hero_mode_ != int(song)) {
         hero_mode_ = int(song);
         lv_obj_set_style_text_color(title_, lv_color_hex(song ? kAmber : kText), 0);
@@ -735,7 +826,9 @@ void Tab5PodcastPage::UpdateHero() {
         lv_label_set_text(title_, heading.c_str());
         lv_obj_scroll_to_y(hero_, 0, LV_ANIM_OFF);
     }
-    if (song && song_trial_)
+    if (song && nas_transport_)
+        meta = "NAS 歌曲库 · " + meta;
+    else if (song && song_trial_)
         meta = "仅试听 · " + meta;
     if (meta != lv_label_get_text(meta_))
         lv_label_set_text(meta_, meta.c_str());
@@ -795,7 +888,8 @@ void Tab5PodcastPage::SetPlayback(bool playing, const char* now_playing, bool pa
     } else if (requested && !playing) {
         SetStatus("正在准备音源，可暂停或停止", kMuted);
     } else if (playing && !now.empty()) {
-        const char* prefix = playback_kind_ == PlaybackKind::Podcast     ? "播客播放中 · "
+        const char* prefix = nas_transport_                              ? "NAS 播放中 · "
+                             : playback_kind_ == PlaybackKind::Podcast   ? "播客播放中 · "
                              : playback_kind_ == PlaybackKind::Favorites ? "收藏歌曲播放中 · "
                              : playback_kind_ == PlaybackKind::Songs     ? "推荐歌曲播放中 · "
                                                                          : "正在播放 · ";
@@ -807,12 +901,7 @@ void Tab5PodcastPage::SetPlayback(bool playing, const char* now_playing, bool pa
 void Tab5PodcastPage::Tick() {
     if (!IsVisible())
         return;
-    if (refreshing_ && uint32_t(lv_tick_get() - refresh_started_) >= 45000) {
-        refreshing_ = false;
-        lv_label_set_text(refresh_label_, "刷新失败");
-        if (!playing_)
-            SetStatus("刷新超时，可点按重试", kError);
-    }
+    UpdateRefresh();
     BindFont();
     UpdateTranscript();
     RefreshFavorites();

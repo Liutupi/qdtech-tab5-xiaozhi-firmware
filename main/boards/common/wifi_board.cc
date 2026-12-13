@@ -25,6 +25,7 @@ static const char *TAG = "WifiBoard";
 
 // Connection timeout in seconds
 static constexpr int CONNECT_TIMEOUT_SEC = 60;
+static constexpr uint64_t WIFI_RETRY_DELAY_US = 10 * 1000000ULL;
 
 WifiBoard::WifiBoard() {
     // Create connection timeout timer
@@ -67,7 +68,10 @@ void WifiBoard::StartNetwork() {
         snprintf(hostname, sizeof(hostname), "%s-%02X%02X", config.ssid_prefix.c_str(), mac[4], mac[5]);
         config.station_hostname = hostname;
     }
-    wifi_manager.Initialize(config);
+    if (!wifi_manager.Initialize(config)) {
+        ScheduleWifiRetry();
+        return;
+    }
 
     // Set unified event callback - forward to NetworkEvent with SSID data
     wifi_manager.SetEventCallback([this](WifiEvent event, const std::string& data) {
@@ -107,10 +111,9 @@ void WifiBoard::TryWifiConnect() {
         esp_timer_start_once(connect_timer_, CONNECT_TIMEOUT_SEC * 1000000ULL);
         WifiManager::GetInstance().StartStation();
     } else {
-        // No SSID configured, enter config mode
-        // Wait for the board version to be shown
-        vTaskDelay(pdMS_TO_TICKS(1500));
-        StartWifiConfigMode();
+        // Leave the board version visible before starting the configuration portal.
+        retry_saved_wifi_ = false;
+        esp_timer_start_once(connect_timer_, 1500000ULL);
     }
 }
 
@@ -118,6 +121,7 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
     switch (event) {
         case NetworkEvent::Connected:
             // Stop timeout timer
+            retry_saved_wifi_ = false;
             esp_timer_stop(connect_timer_);
 #ifdef CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
             // make sure blufi resources has been released
@@ -136,6 +140,8 @@ void WifiBoard::OnNetworkEvent(NetworkEvent event, const std::string& data) {
             ESP_LOGW(TAG, "WiFi disconnected");
             break;
         case NetworkEvent::WifiConfigModeEnter:
+            retry_saved_wifi_ = false;
+            esp_timer_stop(connect_timer_);
             ESP_LOGI(TAG, "WiFi config mode entered");
             in_config_mode_ = true;
             break;
@@ -161,23 +167,56 @@ void WifiBoard::SetNetworkEventCallback(NetworkEventCallback callback) {
 
 void WifiBoard::OnWifiConnectTimeout(void* arg) {
     auto* board = static_cast<WifiBoard*>(arg);
-    ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
+    if (board->timeout_work_pending_.exchange(true)) {
+        esp_timer_start_once(board->connect_timer_, WIFI_RETRY_DELAY_US);
+        return;
+    }
+    // Driver commands may wait for the Wi-Fi coprocessor. Keep the shared timer task free.
+    if (xTaskCreate(
+            [](void* arg) {
+                auto* board = static_cast<WifiBoard*>(arg);
+                auto& wifi = WifiManager::GetInstance();
+                if (!wifi.IsInitialized()) {
+                    board->retry_saved_wifi_ = false;
+                    board->WifiBoard::StartNetwork();
+                } else if (!wifi.IsConnected() && !wifi.IsConfigMode()) {
+                    if (board->retry_saved_wifi_.exchange(false)) {
+                        board->TryWifiConnect();
+                    } else {
+                        ESP_LOGW(TAG, "WiFi connection timeout, entering config mode");
+                        board->StartWifiConfigMode();
+                    }
+                }
+                board->timeout_work_pending_ = false;
+                vTaskDelete(nullptr);
+            },
+            "wifi_recover", 6144, board, 2, nullptr) != pdPASS) {
+        board->timeout_work_pending_ = false;
+        esp_timer_start_once(board->connect_timer_, WIFI_RETRY_DELAY_US);
+    }
+}
 
-    WifiManager::GetInstance().StopStation();
-    board->StartWifiConfigMode();
+void WifiBoard::ScheduleWifiRetry() {
+    retry_saved_wifi_ = true;
+    esp_timer_stop(connect_timer_);
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_timer_start_once(connect_timer_, WIFI_RETRY_DELAY_US));
 }
 
 void WifiBoard::StartWifiConfigMode() {
-    in_config_mode_ = true;
-    // Transition to wifi configuring state
-    Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
 #ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
     auto& wifi_manager = WifiManager::GetInstance();
-
-    wifi_manager.StartConfigAp();
+    if (!wifi_manager.StartConfigAp()) {
+        ESP_LOGW(TAG, "Hotspot unavailable, retrying Wi-Fi in 10 seconds");
+        ScheduleWifiRetry();
+        return;
+    }
 
     // Show config prompt after a short delay
     Application::GetInstance().Schedule([&wifi_manager]() {
+        if (!wifi_manager.IsConfigMode()) {
+            return;
+        }
+        Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring);
         std::string hint = Lang::Strings::CONNECT_TO_HOTSPOT;
         hint += wifi_manager.GetApSsid();
         hint += Lang::Strings::ACCESS_VIA_BROWSER;
@@ -185,10 +224,16 @@ void WifiBoard::StartWifiConfigMode() {
 
         Application::GetInstance().Alert(Lang::Strings::WIFI_CONFIG_MODE, hint.c_str(), "gear", Lang::Sounds::OGG_WIFICONFIG);
     });
-#elif CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
+#else
+    WifiManager::GetInstance().StopStation();
+    in_config_mode_ = true;
+    Application::GetInstance().Schedule(
+        []() { Application::GetInstance().SetDeviceState(kDeviceStateWifiConfiguring); });
+#if CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING
     auto &blufi = Blufi::GetInstance();
     // initialize esp-blufi protocol
     blufi.init();
+#endif
 #endif
 }
 
@@ -201,8 +246,13 @@ void WifiBoard::EnterWifiConfigMode() {
 
     if (state == kDeviceStateSpeaking || state == kDeviceStateNotifying ||
         state == kDeviceStateListening || state == kDeviceStateIdle) {
-        // Reset protocol (close audio channel, reset protocol)
-        Application::GetInstance().ResetProtocol();
+#ifdef CONFIG_USE_HOTSPOT_WIFI_PROVISIONING
+        // Keep the transport available if the hotspot fails and saved Wi-Fi comes back.
+        // Successful reconfiguration replaces it during activation.
+        app.CloseAudioChannelAsync();
+#else
+        app.ResetProtocol();
+#endif
 
         xTaskCreate([](void* arg) {
             auto* board = static_cast<WifiBoard*>(arg);

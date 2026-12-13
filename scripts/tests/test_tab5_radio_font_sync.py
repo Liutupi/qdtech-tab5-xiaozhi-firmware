@@ -134,6 +134,7 @@ public:
     } actions_;
     // Muse 电台 page is created lazily; these harnesses never open it.
     struct PodcastStub {
+        void SetNasTransport(bool) {}
         void Tick() {}
         void SetPlayback(bool, const char*) {}
         template <typename T> void SetEpisodes(const T&) {}
@@ -141,6 +142,10 @@ public:
     PodcastStub* podcast_page_ = nullptr;
     bool IsVisible() const { return true; }
     bool radio_visible = false;
+    bool IsLibraryVisible() const { return false; }
+    void* library_page_ = nullptr;
+    void TickLibrary() {}
+    bool LibraryTransportActive() const { return false; }
     bool IsRadioVisible() const { return radio_visible; }
     void Show(lv_obj_t* page) {
         if (page == muse_page_) {

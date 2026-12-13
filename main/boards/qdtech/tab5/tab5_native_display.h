@@ -2633,7 +2633,8 @@ public:
             lv_label_set_text(message_label_, digest_text_.c_str());
     }
 
-    void SetMusicInfo(const char* title, const char* artist, const char* line) {
+    void SetMusicInfo(const char* title, const char* artist, const char* line,
+                      bool keep_view = false) {
         DisplayLockGuard lock(this);
         if (!lock.locked())
             return;
@@ -2674,9 +2675,21 @@ public:
             // Muse 电台 plays from its own page: show the song there instead.
             if (apps_->IsPodcastVisible())
                 apps_->SetPodcastNowPlaying(music_title_.c_str(), music_artist_.c_str(), line);
-            else if (!apps_->IsRadioVisible())
+            else if (!keep_view && !apps_->IsRadioVisible() && !apps_->IsLibraryVisible())
                 apps_->OpenRadio(false);
         }
+    }
+
+    bool SetPodcastSongRequestStatus(const char* message) {
+        DisplayLockGuard lock(this);
+        return lock.locked() && apps_ && apps_->SetPodcastSongRequestStatus(message);
+    }
+
+    void ChooseSongVersion(const std::string& title, const std::string& artist,
+                           Tab5NativeApps::VersionPicked pick) {
+        DisplayLockGuard lock(this);
+        if (lock.locked() && apps_)
+            apps_->OpenLibraryVersions(title, artist, std::move(pick));
     }
 
     void SetPodcastSongTrial(bool trial) {

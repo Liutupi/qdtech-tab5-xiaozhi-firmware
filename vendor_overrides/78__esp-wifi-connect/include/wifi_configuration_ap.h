@@ -37,7 +37,7 @@ public:
     void SetLanguage(const std::string &language);
     void SetShowOtaConfig(bool show) { show_ota_config_ = show; }
     void SetShowSleepConfig(bool show) { show_sleep_config_ = show; }
-    void Start();
+    esp_err_t Start();
     void Stop();
 #if !CONFIG_IDF_TARGET_ESP32P4
     void StartSmartConfig();
@@ -60,6 +60,7 @@ private:
     httpd_handle_t server_ = NULL;
     EventGroupHandle_t event_group_;
     std::string ssid_prefix_;
+    std::string active_ssid_;
     std::string language_;
     esp_event_handler_instance_t instance_any_id_;
     esp_event_handler_instance_t instance_got_ip_;
@@ -80,8 +81,8 @@ private:
     // Callbacks
     std::function<void()> on_exit_requested_;
 
-    void StartAccessPoint();
-    void StartWebServer();
+    esp_err_t StartAccessPoint();
+    esp_err_t StartWebServer();
 
     // Event handlers
     static void WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t event_id, void* event_data);

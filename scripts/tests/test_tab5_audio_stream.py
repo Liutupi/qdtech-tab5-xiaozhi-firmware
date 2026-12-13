@@ -52,6 +52,19 @@ int main() {
     for (auto u : {"file:///x", "", "https://relay.example/podcast/x/stream96?live=1"})
         assert(RelayUrl("https://relay.example/inbox/token","",u,false).empty());
     assert(RelayUrl("bad-route","","http://cdn.example/x",false).empty());
+    assert(ResolvedLocalRoute("https://relay.example/inbox/t", "nas:8787",
+      "https://relay.example/podcast/t/local96/song-1?sig=test") == LocalFileRoute::Tunnel);
+    assert(ResolvedLocalRoute("https://relay.example/inbox/t", "nas:8787",
+      "http://nas:8787/tab5/podcast/t/local96/song-1") == LocalFileRoute::Lan);
+    assert(ResolvedLocalRoute("", "nas:8787",
+      "http://nas:8787/tab5/podcast/t/local96/song-1") == LocalFileRoute::Lan);
+    for (auto url : {"https://elsewhere.example/podcast/t/local96/1",
+                     "https://relay.example/podcast/wrong/local96/1",
+                     "http://other:8787/tab5/podcast/t/local96/1",
+                     "https://relay.example/podcast/t/stream96?url=/local96/1",
+                     "https://relay.example/podcast/t/local96/"})
+        assert(ResolvedLocalRoute("https://relay.example/inbox/t", "nas:8787", url) ==
+               LocalFileRoute::None);
     auto range=ParseRange("bytes 1000-9999/10000");
     assert(range.valid && range.first==1000 && range.last==9999 && range.total==10000);
     for(auto h:{"bytes */10000","bytes 0-10/10","bytes 10-9/100","bytes 0-1/2147483648",

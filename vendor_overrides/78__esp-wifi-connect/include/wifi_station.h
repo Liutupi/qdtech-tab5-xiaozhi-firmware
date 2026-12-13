@@ -41,7 +41,7 @@ public:
     WifiStation& operator=(const WifiStation&) = delete;
 
     void AddAuth(const std::string &&ssid, const std::string &&password);
-    void Start();
+    esp_err_t Start();
     void Stop();
     bool IsConnected();
     bool WaitForConnected(int timeout_ms = 10000);

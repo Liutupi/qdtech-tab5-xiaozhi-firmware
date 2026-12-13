@@ -80,7 +80,8 @@ private:
     void HandleCommand(Command command, uint32_t sequence = 0);
     void WaitForRetry(int delay_ms, uint32_t stream_generation);
     void PlayCurrentStation(uint32_t stream_generation);
-    bool PlayUrl(const std::string& url, int url_index, uint32_t stream_generation);
+    bool PlayUrl(const std::string& url, int url_index, uint32_t stream_generation,
+                 bool direct_live = false);
     bool IsXiaozhiAudioState() const;
     bool IsCustomUrlSpeakingGraceActive() const;
     bool IsAutonomousCustomUrlSpeaking(int previous_state, int current_state) const;

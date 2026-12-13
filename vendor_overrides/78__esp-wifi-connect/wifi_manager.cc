@@ -39,7 +39,7 @@ void WifiManager::NotifyEvent(WifiEvent event, const std::string& data) {
     // Copy callback under lock, invoke without lock to avoid deadlock
     std::function<void(WifiEvent, const std::string&)> callback;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(callback_mutex_);
         callback = event_callback_;
     }
     if (callback) {
@@ -153,7 +153,12 @@ void WifiManager::StartStation() {
         NotifyEvent(WifiEvent::Disconnected, std::to_string(reason));
     });
 
-    station_->Start();
+    esp_err_t err = station_->Start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Station startup failed: %s", esp_err_to_name(err));
+        station_->Stop();
+        return;
+    }
     station_active_ = true;
 }
 
@@ -221,26 +226,24 @@ std::string WifiManager::GetMacAddress() const {
 
 // ==================== Config AP Mode ====================
 
-void WifiManager::StartConfigAp() {
+bool WifiManager::StartConfigAp() {
     std::unique_lock<std::mutex> lock(mutex_);
 
     if (!initialized_) {
         ESP_LOGE(TAG, "Not initialized");
-        return;
+        return false;
     }
     if (config_mode_active_) {
         ESP_LOGW(TAG, "Config AP already active");
-        return;
+        return true;
     }
 
-    // Auto-stop station if active
-    if (station_active_) {
+    // Serialize the station-to-AP handoff before notifying listeners.
+    const bool stopped_station = station_active_;
+    if (stopped_station) {
         ESP_LOGI(TAG, "Stopping station before starting config AP");
         station_->Stop();
         station_active_ = false;
-        lock.unlock();
-        NotifyEvent(WifiEvent::Disconnected);
-        lock.lock();
     }
 
     ESP_LOGI(TAG, "Starting config AP");
@@ -256,12 +259,21 @@ void WifiManager::StartConfigAp() {
         StopConfigAp();
     });
 
-    config_ap_->Start();
-    config_mode_active_ = true;
+    esp_err_t err = config_ap_->Start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Configuration hotspot startup failed: %s", esp_err_to_name(err));
+        config_ap_->Stop();
+    }
+    config_mode_active_ = err == ESP_OK;
 
     lock.unlock();
-    NotifyEvent(WifiEvent::ConfigModeEnter);
-    lock.lock();
+    if (stopped_station) {
+        NotifyEvent(WifiEvent::Disconnected);
+    }
+    if (err == ESP_OK) {
+        NotifyEvent(WifiEvent::ConfigModeEnter);
+    }
+    return err == ESP_OK;
 }
 
 void WifiManager::StopConfigAp() {
@@ -310,6 +322,6 @@ void WifiManager::SetPowerSaveLevel(WifiPowerSaveLevel level) {
 // ==================== Event ====================
 
 void WifiManager::SetEventCallback(std::function<void(WifiEvent, const std::string&)> callback) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::lock_guard<std::mutex> lock(callback_mutex_);
     event_callback_ = std::move(callback);
 }

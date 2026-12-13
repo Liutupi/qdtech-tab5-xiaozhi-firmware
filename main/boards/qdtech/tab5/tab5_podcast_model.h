@@ -118,6 +118,21 @@ inline bool SameEpisodes(const EpisodeList& a, const EpisodeList& b) {
 }
 // Immutable once published: snapshots and pages share it instead of copying text.
 using SharedEpisodes = std::shared_ptr<const EpisodeList>;
+enum class RefreshState {
+    Queued,
+    WaitingForPlayback,
+    WaitingForMemory,
+    Fetching,
+    Retrying,
+    Complete
+};
+
+struct RefreshProgress {
+    uint32_t request_id;
+    RefreshState state;
+    SharedEpisodes episodes;
+};
+
 inline std::shared_ptr<EpisodeList> MakeEpisodes() {
     return std::allocate_shared<EpisodeList>(PsramAllocator<EpisodeList>());
 }

@@ -18,7 +18,7 @@ class PodcastMemoryTests(unittest.TestCase):
         gate = source[source.index("bool CanRefreshPodcasts("):
                       source.index("std::string HttpGetDirect(")]
         fetch = source[source.index("bool Inbox::FetchPodcasts("):
-                       source.index("bool Inbox::Poll()")]
+                       source.index("bool Inbox::PollPodcasts()")]
         run = source[source.index("void Inbox::Run()"):
                      source.index("bool Inbox::PollMusic()")]
         harness = r'''
@@ -29,9 +29,10 @@ class PodcastMemoryTests(unittest.TestCase):
 #include <mutex>
 #include <string>
 #include <vector>
+#include <utility>
 #include <cJSON.h>
-#include "tab5_playback_buffer.h"
 #include "tab5_podcast_transcript.h"
+#include "tab5_playback_buffer.h"
 #define ESP_LOGW(...) ((void)0)
 constexpr size_t kMaxPodcastBytes=192*1024;
 constexpr int kPodcastLimit=6,kPollSeconds=60,kFirstPollDelayMs=20000,kMusicPollMs=4000;
@@ -47,9 +48,12 @@ struct Application {
 int http_calls=0,json_allocs=0;
 bool start_during_http=false,pressure_during_parse=false;
 int status_code=200;
-std::string response=R"({"episodes":[{"id":1,"title":"Daily radio","script":"A long script that requires a heap allocation","from":"Muse","time":"07:30","audio_url":"https://relay/a.mp3","tracks":[{"title":"A long song title","artist":"Artist"}],"transcript":{"audio_filename":"a.mp3","cues":[{"start_ms":0,"end_ms":2000,"text":"Opening narration","kind":"speech"}]}},{"id":2,"title":"Earlier radio"}]})";
-std::string HttpGet(const std::string&,int* status,size_t max_bytes) {
- assert(max_bytes==kMaxPodcastBytes);++http_calls;*status=status_code;
+uint32_t refresh_key=0;
+uint32_t esp_random() {return ++refresh_key;}
+std::string response=R"({"episodes":[{"id":2,"title":"Daily radio","script":"A long script that requires a heap allocation","from":"Muse","time":"07:30","audio_url":"https://relay/a.mp3","tracks":[{"title":"A long song title","artist":"Artist"}],"transcript":{"audio_filename":"a.mp3","cues":[{"start_ms":0,"end_ms":2000,"text":"Opening narration","kind":"speech"}]}},{"id":1,"title":"Earlier radio"}]})";
+std::string HttpGet(const std::string& url,int* status,size_t max_bytes,int timeout,bool revalidate) {
+ assert(revalidate && url=="test?limit=6&refresh="+std::to_string(http_calls+1));
+ assert(timeout==8000 && max_bytes==kMaxPodcastBytes);++http_calls;*status=status_code;
  if(start_during_http)Application::GetInstance().active=true;
  return response;
 }
@@ -59,7 +63,7 @@ void* JsonAlloc(size_t n) {
 }
 void JsonFree(void* p) {if(p)--json_allocs;std::free(p);}
 ''' + gate + r'''
-int loop_count=0,music_polls=0,full_polls=0,lookups=0;
+int loop_count=0,music_polls=0,full_polls=0,lookups=0,podcast_polls=0;
 int64_t now_us=0;
 int64_t esp_timer_get_time() {return now_us;}
 constexpr int pdTRUE=1;
@@ -70,18 +74,29 @@ int ulTaskNotifyTake(int,int delay) {
  // Playback and fragmentation defer a pending refresh; stopping retries it.
  if(loop_count==2)Application::GetInstance().active=false;
  if(loop_count==3)largest_psram=1024*1024;
- if(loop_count==4)throw 42;
+ if(loop_count==7)throw 42;
  return 0;
 }
 namespace tab5_muse {
 class Inbox {
  public:
  std::mutex mutex_;
- bool track_pending_=false,refresh_requested_=false;
+ bool refresh_requested_=false,podcast_refresh_requested_=false;
+ uint32_t podcast_request_id_=7;
+ tab5_podcast::RefreshState podcast_refresh_state_=tab5_podcast::RefreshState::Queued;
+ std::vector<tab5_podcast::RefreshState> states;
+ void SetPodcastRefreshState(uint32_t id,tab5_podcast::RefreshState state) {
+  if(id==podcast_request_id_) { states.push_back(state);podcast_refresh_state_=state; }
+ }
  void Run();
  bool FetchPodcasts(const std::string&,tab5_podcast::EpisodeList*);
- void ServeTrackRequest() {++lookups;}
- bool PollMusic() {++music_polls;return true;}
+ void ServeLibraryRequest() {}
+ bool pending_song=false;
+ int served_song=0;
+ void ServeTrackRequest() {++lookups;if(pending_song){++served_song;pending_song=false;}}
+ bool HasPlaybackRequest() {return pending_song;}
+ bool PollMusic() {assert(!pending_song);++music_polls;return true;}
+ bool PollPodcasts() {if(podcast_polls==0)pending_song=true;return ++podcast_polls == 2;}
  bool Poll() {++full_polls;assert(!Application::GetInstance().active);return true;}
 };
 ''' + fetch + run + r'''
@@ -108,6 +123,18 @@ int main() {
  assert(json_allocs==0 && out[0].script=="A long script that requires a heap allocation");
  assert(out[0].tracks.size()==1 && out[0].cues.size()==1);
  assert(out[0].cues[0].text=="Opening narration");
+ // A 35 KiB response and modest fragmented PSRAM must not suppress the request.
+ free_psram=600*1024;largest_psram=128*1024;
+ out.clear();
+ response=R"({"latest_id":56,"episodes":[{"id":54},{"id":55,"audio_url":{"bad":true}},{"id":56,"transcript":{"cues":[null,{}]}}]})";
+ response.append(35*1024-response.size(),' ');
+ assert(inbox.FetchPodcasts("test",&out) && out.size()==3);
+ assert(out.front().id==56 && out[1].id==55 && out[1].audio_url.empty());
+ out.clear();
+ response=R"({"latest_id":56,"episodes":[{"id":"56"},{"id":54}]})";
+ assert(!inbox.FetchPodcasts("test",&out));
+ out.clear();out.push_back(tab5_podcast::Episode{});
+ out[0].title="Daily radio";
  // A failed refresh keeps the last valid list intact.
  auto cached=out;out.clear();status_code=503;
  assert(!inbox.FetchPodcasts("test",&out) && out.empty() && json_allocs==0);
@@ -118,7 +145,11 @@ int main() {
  Application::GetInstance().active=true;largest_psram=64*1024;
  inbox.refresh_requested_=true;
  try {inbox.Run();assert(false);}catch(int value){assert(value==42);}
- assert(loop_count==4 && music_polls==4 && lookups==4 && full_polls==1);
+ assert(loop_count==7 && music_polls==7 && lookups==8 && inbox.served_song==1);
+ assert(full_polls==1 && podcast_polls==2);
+ using State=tab5_podcast::RefreshState;
+ assert((inbox.states==std::vector<State>{State::WaitingForPlayback,State::WaitingForPlayback,
+   State::WaitingForMemory,State::Fetching,State::Retrying,State::Fetching,State::Complete}));
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

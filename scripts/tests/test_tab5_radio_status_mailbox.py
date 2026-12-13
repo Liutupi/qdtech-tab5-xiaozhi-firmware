@@ -26,6 +26,7 @@ def make_harness(source: str) -> str:
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <cassert>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -81,9 +82,15 @@ public:
     // Muse 电台 episode session (off unless a case turns it on).
     bool podcast_session_ = false;
     uint32_t podcast_generation_ = 0;
+    std::atomic<bool> nas_music_{false};
+    std::atomic<uint32_t> nas_ended_generation_{0};
     int podcast_index_ = 0;
     int podcast_starts = 0, podcast_started_index = -1;
-    void StartPodcastTrack(int index) { ++podcast_starts; podcast_started_index = index; }
+    void StartPodcastTrack(int index, bool advancing) {
+        assert(advancing);
+        ++podcast_starts;
+        podcast_started_index = index;
+    }
 ''' + ended_method + r'''
     void Emit(const char* station, const char* state, const char* meta) {
         auto* native_display = &display;
@@ -209,6 +216,21 @@ int main() {
     app.Drain();
     if (board.podcast_starts != 1) return 17;
     board.podcast_session_ = false;
+
+    // Ending a NAS song must never request a NetEase recommendation.
+    board.nas_music_ = true;
+    board.music_continuous_ = true;
+    board.music_continuous_session_ = true;
+    board.music_track_.Begin(31, "NAS 歌曲", "");
+    board.Emit("NAS 歌曲", "Stopped", "Music ended");
+    app.Drain();
+    if (board.next_requests != 1 || board.podcast_starts != 1 ||
+        board.nas_ended_generation_.exchange(0) != 31) return 18;
+    board.Emit("NAS 歌曲", "Stopped", "Music ended");
+    ++board.music_request_generation_;
+    app.Drain();
+    if (board.nas_ended_generation_.load() != 0) return 19;
+    board.nas_music_ = false;
 
     // Truncation must preserve a complete UTF-8 prefix of an oversized title.
     std::string long_title(766, 'a');

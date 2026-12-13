@@ -1,14 +1,17 @@
 #include "tab5_sd.h"
 
 #include <atomic>
+#include <mutex>
 
-#include <esp_log.h>
-#include <esp_vfs_fat.h>
-#include <sdmmc_cmd.h>
 #include <driver/sdmmc_host.h>
+#include <esp_log.h>
+#include <esp_lvgl_port.h>
+#include <esp_vfs_fat.h>
+#include <sd_protocol_defs.h>
 #include <sd_pwr_ctrl_by_on_chip_ldo.h>
-#include <sys/stat.h>
+#include <sdmmc_cmd.h>
 #include <stdio.h>
+#include <sys/stat.h>
 
 #ifdef LV_LVGL_H_INCLUDE_SIMPLE
 #include "lvgl.h"
@@ -29,18 +32,56 @@
 // ESP-Hosted (C6 Wi-Fi over SDIO) already calls sdmmc_host_init() and claims it.
 // A second sdmmc_host_init() from esp_vfs_fat_sdmmc_mount fails with
 // ESP_ERR_NOT_FOUND ("no available sd host controller") — ESP-IDF issue 16233.
-// Official workaround (esp_hosted/examples/host_sdcard_with_hosted): replace
-// host.init/deinit with no-ops so mount only adds slot 0 to the existing controller.
+// Attach to the existing controller. Mount failures must release slot 0 so
+// a retry can attach it again, without disconnecting Wi-Fi on slot 1.
 static esp_err_t SdHostInitDummy() {
     return ESP_OK;
 }
-static esp_err_t SdHostDeinitDummy() {
-    return ESP_OK;
+static esp_err_t SdHostDeinitSlot(int slot) {
+    if (slot != SDMMC_HOST_SLOT_0)
+        return ESP_ERR_INVALID_ARG;
+    return sdmmc_host_deinit_slot(slot);
+}
+
+static esp_err_t SdCardTransaction(int slot, sdmmc_command_t* cmd) {
+    // Keep another SD file operation from starting between the failed read and CMD12.
+    // The Wi-Fi coprocessor uses its own host callback on slot 1.
+    static std::mutex card_mutex;
+    std::lock_guard<std::mutex> guard(card_mutex);
+    const bool multiblock = cmd->opcode == MMC_READ_BLOCK_MULTIPLE;
+    if (!multiblock && cmd->opcode != MMC_READ_BLOCK_SINGLE)
+        return sdmmc_host_do_transaction(slot, cmd);
+
+    const sdmmc_command_t request = *cmd;
+    for (unsigned attempt = 0;; ++attempt) {
+        const esp_err_t result = sdmmc_host_do_transaction(slot, cmd);
+        const esp_err_t error = result == ESP_OK ? cmd->error : result;
+        if (error != ESP_ERR_TIMEOUT && error != ESP_ERR_INVALID_CRC)
+            return result;
+        if (multiblock) {
+            // A failed CMD18 can leave the card in DATA, including on the final attempt.
+            sdmmc_command_t stop{};
+            stop.opcode = MMC_STOP_TRANSMISSION;
+            stop.flags = SCF_CMD_AC | SCF_RSP_R1B | SCF_WAIT_BUSY;
+            stop.timeout_ms = 100;
+            const esp_err_t sent = sdmmc_host_do_transaction(slot, &stop);
+            const esp_err_t stopped = sent == ESP_OK ? stop.error : sent;
+            ESP_LOGW(TAG, "Stopping interrupted SD read (%s): %s", esp_err_to_name(error),
+                     esp_err_to_name(stopped));
+            if (stopped != ESP_OK)
+                return result;
+        }
+        if (attempt != 0)
+            return result;
+        // A successful reread here avoids latching a transient error into the open FAT file.
+        *cmd = request;
+    }
 }
 
 static sdmmc_card_t* s_card = nullptr;
 static sd_pwr_ctrl_handle_t s_pwr = nullptr;
 static std::atomic<bool> s_ready{false};
+static std::mutex s_mount_mutex;
 static lv_fs_drv_t s_fs_drv;
 
 static void* FsOpen(lv_fs_drv_t* drv, const char* path, lv_fs_mode_t mode) {
@@ -89,19 +130,25 @@ static void RegisterLvglFs() {
     lv_fs_drv_register(&s_fs_drv);
 }
 
-bool Tab5SdMountAndRegisterFs() {
+bool Tab5SdMountAndRegisterFs(bool conservative) {
+    std::lock_guard<std::mutex> guard(s_mount_mutex);
     if (s_ready) {
         return true;
     }
 
     // Match M5Tab5-UserDemo bsp_sdcard_init() + host_sdcard_with_hosted:
-    // SDMMC 4-bit, slot 0, LDO_VO4 supplies SDMMC IO / card power.
+    // SDMMC slot 0, LDO_VO4 supplies SDMMC IO / card power.
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.slot = SDMMC_HOST_SLOT_0;
-    host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;
+    // Match the C6 clock on the shared P4 host. Persistent CRC failures
+    // at both 20 and 10 MHz in four-bit mode require a narrower data bus.
+    host.max_freq_khz = conservative ? SDMMC_FREQ_DEFAULT / 2 : SDMMC_FREQ_DEFAULT;
+    host.flags &= ~SDMMC_HOST_FLAG_4BIT;
+    host.do_transaction = SdCardTransaction;
     // Reuse the controller ESP-Hosted already created (see comment above).
     host.init = SdHostInitDummy;
-    host.deinit = SdHostDeinitDummy;
+    host.flags |= SDMMC_HOST_FLAG_DEINIT_ARG;
+    host.deinit_p = SdHostDeinitSlot;
 
     if (s_pwr == nullptr) {
         sd_pwr_ctrl_ldo_config_t ldo_config = {
@@ -120,7 +167,7 @@ bool Tab5SdMountAndRegisterFs() {
     // P4 defaults already map CLK=43 CMD=44 D0-D3=39-42; set width + pins
     // explicitly so a future IDF default change cannot silently break us.
     sdmmc_slot_config_t slot_config = SDMMC_SLOT_CONFIG_DEFAULT();
-    slot_config.width = 4;
+    slot_config.width = 1;
     slot_config.clk = GPIO_NUM_43;
     slot_config.cmd = GPIO_NUM_44;
     slot_config.d0 = GPIO_NUM_39;
@@ -137,8 +184,9 @@ bool Tab5SdMountAndRegisterFs() {
         .allocation_unit_size = 16 * 1024,
     };
 
-    ESP_LOGI(TAG, "Mounting SDMMC 4-bit slot0 at %s (CLK=%d CMD=%d D0-3=%d-%d)", TAB5_SD_MOUNT,
-             (int)slot_config.clk, (int)slot_config.cmd, (int)slot_config.d0, (int)slot_config.d3);
+    ESP_LOGI(TAG, "Mounting SDMMC slot0 at %s (%u-bit, %d kHz; CLK=%d CMD=%d)", TAB5_SD_MOUNT,
+             unsigned(slot_config.width), host.max_freq_khz, int(slot_config.clk),
+             int(slot_config.cmd));
 
     esp_err_t err = esp_vfs_fat_sdmmc_mount(TAB5_SD_MOUNT, &host, &slot_config, &mount_config,
                                             &s_card);
@@ -154,7 +202,9 @@ bool Tab5SdMountAndRegisterFs() {
 
     sdmmc_card_print_info(stdout, s_card);
 
+    lvgl_port_lock(0);
     RegisterLvglFs();
+    lvgl_port_unlock();
     s_ready = true;
     ESP_LOGI(TAG, "SD mounted at %s, LVGL FS 'S' ready", TAB5_SD_MOUNT);
     return true;

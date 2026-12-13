@@ -21,11 +21,33 @@ int main() {
     assert(!idle.Ready(now + 24) && idle.Ready(now + 25));
     idle.Result(Error::Cancelled, now);
     assert(!idle.Failed());
-    sleep.Result(Error::Crc, now);
+    assert(sleep.Result(Error::Crc, now));
+    assert(!sleep.Failed() && sleep.Ready(now + 100));
+    assert(sleep.Result(Error::Format, now + 100));
+    assert(!sleep.Result(Error::Format, now + 300));
     assert(sleep.Failed() && !sleep.Ready(now + 100000));
+    StreamRecovery transient;
+    assert(transient.Result(Error::Bounds, now));
+    transient.Opened();
+    transient.Result(Error::Ok, now + 100, true);
+    assert(!transient.Failed() && transient.Ready(now + 100));
     StreamRecovery payload;
     payload.Result(Error::Crc, now, true);
     assert(!payload.Failed() && payload.Ready(now + 25));
+
+    StreamRecovery flaky;
+    flaky.Opened();
+    assert(flaky.Result(Error::Io, 0, true));
+    flaky.Opened();
+    flaky.Result(Error::Ok, 100);
+    flaky.Result(Error::Ok, 105, true);
+    assert(flaky.Result(Error::Io, 110, true));
+    assert(!flaky.Ready(210) && flaky.Ready(310));
+    flaky.Opened();
+    for (int i = 0; i < 8; ++i)
+        flaky.Result(Error::Ok, 310 + i, true);
+    assert(flaky.Result(Error::Io, 320, true));
+    assert(!flaky.Ready(419) && flaky.Ready(420));
 
     FrameContinuity video;
     video.Begin(0);

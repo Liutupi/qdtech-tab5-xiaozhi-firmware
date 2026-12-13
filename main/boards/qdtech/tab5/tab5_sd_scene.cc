@@ -4,8 +4,11 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
 #include <mutex>
 #include <new>
+#include <sys/stat.h>
+#include <unistd.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -34,10 +37,9 @@ static_assert(Layout::kSrcBytes <= kBytes, "wide frames fit the existing staging
 constexpr size_t kOutBytes = Layout::kOutBytes;  // composed opaque RGB565 slot
 constexpr int kVideoX = nabo_sky::kVideoLeft;    // window/image inside the wider sky
 static_assert(kVideoX + Layout::kOutW - 1 == nabo_sky::kVideoRight);
-// Measured on device with aligned DMA: ~5MB/s, single 8KB calls stalling up to
-// 170ms while SDIO Wi-Fi shares the controller. 64KB reads cut the call count
-// 8x; budgets cover a stalled-but-progressing frame instead of discarding it.
-constexpr size_t kReadChunk = 64 * 1024;
+// The card and Wi-Fi share the controller. Bound each DMA burst while retaining
+// multi-sector transfers and enough time for a single retry.
+constexpr size_t kReadChunk = 8 * 1024;
 // kCallDeadlineMs bounds one blocking read call and, separately, the frame CRC.
 constexpr uint32_t kCallDeadlineMs = 300, kReadDeadlineMs = 500, kFrameDeadlineMs = 600;
 constexpr const char* kPaths[] = {"/sdcard/tab5/nabo/idle.nab", "/sdcard/tab5/nabo/transition.nab",
@@ -47,49 +49,44 @@ class SdSource : public nabo_sd::Source {
 public:
     ~SdSource() override { Close(); }
     void Close() {
-        if (file_)
-            std::fclose(file_);
-        file_ = nullptr;
+        if (fd_ >= 0)
+            ::close(fd_);
+        fd_ = -1;
         size_ = 0;
         position_ = -1;
     }
     bool Open(const char* path) {
         Close();
-        file_ = std::fopen(path, "rb");
-        if (!file_)
+        fd_ = ::open(path, O_RDONLY);
+        if (fd_ < 0)
             return false;
-        std::setvbuf(file_, nullptr, _IONBF, 0);
-        if (std::fseek(file_, 0, SEEK_END))
+        struct stat info{};
+        if (::fstat(fd_, &info) != 0 || info.st_size < 0) {
+            Close();
             return false;
-        long n = std::ftell(file_);
-        if (n < 0)
-            return false;
-        size_ = n;
-        position_ = n;
+        }
+        size_ = info.st_size;
+        position_ = 0;
         return true;
     }
     uint64_t Size() const override { return size_; }
     size_t ReadAt(uint32_t off, uint8_t* out, size_t n) override {
-        if (!file_)
+        if (fd_ < 0)
             return 0;
-        // Only this worker owns the FILE; consecutive chunks already have the
-        // desired cursor. Timeline jumps still perform an absolute seek.
-        if (position_ < 0 || uint64_t(position_) != off) {
-            if (std::fseek(file_, off, SEEK_SET)) {
-                position_ = -1;
-                return 0;
-            }
+        if (position_ != off && ::lseek(fd_, off, SEEK_SET) != static_cast<off_t>(off)) {
+            position_ = -1;
+            return 0;
         }
-        const size_t got = std::fread(out, 1, n, file_);
-        position_ = std::ferror(file_) ? -1 : long(uint64_t(off) + got);
-        return got;
+        const ssize_t got = ::read(fd_, out, n);
+        position_ = got < 0 ? -1 : int64_t(off) + got;
+        return got < 0 ? 0 : size_t(got);
     }
     uint64_t NowMs() const override { return esp_timer_get_time() / 1000; }
 
 private:
-    FILE* file_ = nullptr;
+    int fd_ = -1;
     uint64_t size_ = 0;
-    long position_ = -1;
+    int64_t position_ = -1;
 };
 lv_obj_t* Box(lv_obj_t* parent, int x, int y, int w, int h, uint32_t color, int radius = 0,
               bool opaque = true) {
@@ -159,7 +156,7 @@ public:
         const uint32_t pool_us = esp_timer_get_time() - pool_started;
         auto* self = new (mem) Tab5SdSceneReader(a, b, c, staging, encoded, background, overlay);
         // Priority 2: above timer/UDP housekeeping, below LVGL(4) and audio(5/8).
-        if (xTaskCreate(Run, "nabo_sd", 6144, self, 2, nullptr) != pdPASS) {
+        if (xTaskCreate(Run, "nabo_sd", 7168, self, 2, nullptr) != pdPASS) {
             self->~Tab5SdSceneReader();
             heap_caps_free(mem);
             heap_caps_free(a);
@@ -292,7 +289,6 @@ private:
                             e = pack_.Open(source_, kBytes, kCallDeadlineMs, true, kReadDeadlineMs,
                                            kFrameDeadlineMs);
                             pack_.SetReadChunk(kReadChunk);
-                            pack_.SetVerifyOnce(true);
                         }
                         const unsigned count =
                             clip < 4 ? kCounts[clip] : nabo_scene::kActions[clip - 4].frames;
@@ -315,6 +311,7 @@ private:
                         open_us = esp_timer_get_time() - begin;
                         if (e == nabo_sd::Error::Ok) {
                             open_clip = clip;
+                            recovery[clip].Opened();
                             composer_.SetLegacy(legacy);
                             if (clip < 4 && !legacy)
                                 lively_.store(true, std::memory_order_release);
@@ -368,8 +365,11 @@ private:
                                  unsigned(t.crc_bytes), unsigned(t.crc_chunks), unsigned(t.crc_us),
                                  unsigned(t.crc_max_us), unsigned(t.decode_us));
                     }
-                    recovery[clip].Result(e, source_.NowMs(), trace.attempted);
-                    if (e == nabo_sd::Error::Timeout) {
+                    if (recovery[clip].Result(e, source_.NowMs(), trace.attempted)) {
+                        source_.Close();
+                        open_clip = -1;
+                        ESP_LOGW("NaboSD", "clip=%u SD read failed; reopening after backoff", clip);
+                    } else if (e == nabo_sd::Error::Timeout) {
                         ESP_LOGW("NaboSD",
                                  "clip=%u slow read; retrying without disabling animation", clip);
                     } else if (e == nabo_sd::Error::Crc && trace.attempted) {

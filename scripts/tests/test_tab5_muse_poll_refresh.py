@@ -15,7 +15,7 @@ CJSON = ROOT / 'managed_components/espressif__cjson/cJSON'
 class MusePollRefreshTests(unittest.TestCase):
     def test_same_episode_audio_arrives_without_inbox_changes_and_failed_refresh_keeps_cache(self):
         source = (BOARD / 'tab5_muse_inbox.cc').read_text()
-        poll = source[source.index('bool Inbox::Poll()'):source.index('\n}  // namespace tab5_muse')]
+        poll = source[source.index('bool Inbox::PollPodcasts()'):source.index('\n}  // namespace tab5_muse')]
         header = (BOARD / 'tab5_muse_inbox.h').read_text()
         structs = header[header.index('struct Message {'):header.index('class Inbox {')]
         harness = r'''
@@ -50,6 +50,8 @@ public:
  Snapshot snapshot_;
  std::string topic_;
  int failures_=0;
+ int minimum_podcast_id_=0;
+ bool podcast_refresh_requested_=false;
  std::function<void(const Snapshot&)> listener_;
  bool fetch_ok=true;
  tab5_podcast::EpisodeList feed;
@@ -63,6 +65,7 @@ public:
  int nabo_polls=0;
  void PollNabo(const std::string&) {++nabo_polls;}
  bool Poll();
+ bool PollPodcasts();
 };
 ''' + poll + r'''
 }
@@ -74,33 +77,36 @@ int main() {
  episode.tracks={{"Song","Artist"}};inbox.feed={episode};
  int callbacks=0;tab5_muse::Snapshot seen;
  inbox.listener_=[&](const auto& value){++callbacks;seen=value;};
- assert(inbox.Poll() && callbacks==1 && seen.podcast_ok && seen.poll_count==1);
- assert(live_json_allocations==0 && seen.latest_id==13);
- assert(seen.mcp_url=="https://relay.example/mcp/test");
- assert(seen.messages.size()==1 && seen.messages[0].title=="Morning");
- assert(seen.messages[0].body=="Episode script" && seen.messages[0].from=="Muse");
- assert(seen.messages[0].time=="07:30" && inbox.topic_=="muse");
- auto first=seen.episodes;
- // All inbox fields and episode IDs stay identical. Only late MP3 delivery changes.
- inbox.feed[0].audio_url="https://relay.example/narration.mp3";
- assert(inbox.Poll() && callbacks==2 && seen.poll_count==2);
- assert(seen.episodes!=first && (*seen.episodes)[0].audio_url==inbox.feed[0].audio_url);
- assert((*first)[0].audio_url.empty());
- auto updated=seen.episodes;
- assert(inbox.Poll() && callbacks==3 && seen.poll_count==3 && seen.episodes==updated);
- // A failing episode request must finish the refresh with an error while preserving data.
- inbox.fetch_ok=false;
- assert(inbox.Poll() && callbacks==4 && !seen.podcast_ok && seen.episodes==updated);
+ assert(inbox.Poll() && callbacks==1 && seen.poll_count==0 && seen.latest_id==13);
+ assert(seen.messages.size()==1 && inbox.topic_=="muse" && live_json_allocations==0);
+ inbox.snapshot_.podcast_latest_id=54;
+ episode.id=56;
+ inbox.feed={episode};
+ // The direct feed publishes #56 even with no valid inbox response.
  body="invalid";
- assert(!inbox.Poll() && callbacks==5 && !seen.podcast_ok && seen.episodes==updated);
- assert(seen.poll_count==5 && live_json_allocations==0);
- // Older relays without a podcast endpoint derive episodes from owned messages.
- body=R"({"messages":[{"id":14,"title":"Legacy radio","body":"Intro text","from":"每日电台","time":"07:30"}],"latest_id":14})";
- assert(inbox.Poll() && callbacks==6 && seen.podcast_ok && seen.poll_count==6);
- assert(seen.podcast_latest_id==14 && seen.episodes->size()==1);
- assert((*seen.episodes)[0].script=="Intro text" && seen.messages[0].body=="Intro text");
- assert(live_json_allocations==0);
+ assert(!inbox.Poll() && seen.poll_count==0);
+ assert(inbox.PollPodcasts() && seen.podcast_ok && seen.poll_count==1);
+ assert(seen.podcast_latest_id==56 && seen.episodes->front().id==56);
+ auto first=seen.episodes;
+ inbox.feed[0].audio_url="https://relay.example/narration.mp3";
+ assert(inbox.PollPodcasts() && seen.poll_count==2 && seen.episodes!=first);
+ assert(first->front().audio_url.empty());
+ auto updated=seen.episodes;
+ inbox.fetch_ok=false;
+ assert(!inbox.PollPodcasts() && !seen.podcast_ok && seen.episodes==updated);
+ inbox.fetch_ok=true; inbox.feed[0].id=54;
+ assert(!inbox.PollPodcasts() && !seen.podcast_ok && seen.episodes==updated);
+ assert(seen.poll_count==4 && live_json_allocations==0);
 
+ // The tunnel can return a valid but stale list while the inbox already advertises #63.
+ body=R"({"messages":[{"id":13,"title":"Morning","body":"Episode script","from":"Muse","time":"07:30"}],"latest_id":13,"podcast_latest_id":63,"mcp_url":"https://relay.example/mcp/test","discovery_topic":"muse"})";
+ assert(inbox.Poll() && inbox.podcast_refresh_requested_);
+ inbox.podcast_refresh_requested_=false;
+ inbox.feed[0].id=56;
+ assert(!inbox.PollPodcasts() && !seen.podcast_ok && seen.episodes==updated);
+ assert(inbox.Poll() && !inbox.podcast_refresh_requested_);
+ inbox.feed[0].id=63;
+ assert(inbox.PollPodcasts() && seen.podcast_ok && seen.podcast_latest_id==63);
 }
 '''
         with tempfile.TemporaryDirectory() as directory:

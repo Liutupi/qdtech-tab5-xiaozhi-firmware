@@ -5,6 +5,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_idf_version.h>
+#include <esp_check.h>
 #include <esp_log.h>
 #include <esp_wifi.h>
 #include <nvs.h>
@@ -76,19 +77,22 @@ void WifiStation::Stop() {
     }
 
     // Now safe to stop scan, disconnect and stop WiFi (no event callbacks will fire)
-    esp_wifi_scan_stop();
-    esp_wifi_disconnect();
-    esp_wifi_stop();
-
     if (station_netif_ != nullptr) {
+        esp_wifi_scan_stop();
+        esp_wifi_disconnect();
+        esp_wifi_stop();
         esp_netif_destroy_default_wifi(station_netif_);
         station_netif_ = nullptr;
     }
 
     // Reset was_connected_ flag to prevent stale state from affecting subsequent sessions
     was_connected_ = false;
+    connect_queue_.clear();
 
     // Clear connected bit
+    if (!event_group_) {
+        return;
+    }
     xEventGroupClearBits(event_group_, WIFI_EVENT_CONNECTED);
 
     // Set stopped event AFTER cleanup is complete to unblock WaitForConnected
@@ -112,18 +116,25 @@ void WifiStation::OnDisconnected(std::function<void(int reason)> on_disconnected
     on_disconnected_ = on_disconnected;
 }
 
-void WifiStation::Start() {
+esp_err_t WifiStation::Start() {
     // Note: esp_netif_init() and esp_wifi_init() should be called once before calling this method
     // WiFi driver is initialized by WifiManager::Initialize() and kept alive
 
     // Clear stopped event bit so WaitForConnected works properly
     // Clear scan done bit so Stop() can wait for scan to complete
+    ESP_RETURN_ON_FALSE(event_group_, ESP_ERR_NO_MEM, TAG, "No event group for station");
     xEventGroupClearBits(event_group_, WIFI_EVENT_STOPPED | WIFI_EVENT_SCAN_DONE_BIT);
     use_saved_channels_scan_ = true;
     last_scan_used_saved_channels_ = false;
 
     // Create the default WiFi station interface
-    station_netif_ = esp_netif_create_default_wifi_sta();
+    const esp_netif_config_t sta = ESP_NETIF_DEFAULT_WIFI_STA();
+    station_netif_ = esp_netif_new(&sta);
+    ESP_RETURN_ON_FALSE(station_netif_, ESP_ERR_NO_MEM, TAG, "Create station interface");
+    ESP_RETURN_ON_ERROR(esp_netif_attach_wifi_station(station_netif_), TAG,
+                        "Attach station interface");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_default_wifi_sta_handlers(), TAG,
+                        "Install station interface handlers");
     if (!hostname_.empty()) {
         esp_err_t err = esp_netif_set_hostname(station_netif_, hostname_.c_str());
         if (err == ESP_OK) {
@@ -131,23 +142,6 @@ void WifiStation::Start() {
         } else {
             ESP_LOGW(TAG, "Failed to set station DHCP hostname: %s", esp_err_to_name(err));
         }
-    }
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &WifiStation::WifiEventHandler,
-                                                        this,
-                                                        &instance_any_id_));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
-                                                        IP_EVENT_STA_GOT_IP,
-                                                        &WifiStation::IpEventHandler,
-                                                        this,
-                                                        &instance_got_ip_));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    if (max_tx_power_ != 0) {
-        ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(max_tx_power_));
     }
 
     // Setup the timer to scan WiFi.
@@ -165,7 +159,22 @@ void WifiStation::Start() {
         .name = "WiFiScanTimer",
         .skip_unhandled_events = false
     };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &timer_handle_));
+    ESP_RETURN_ON_ERROR(esp_timer_create(&timer_args, &timer_handle_), TAG,
+                        "Create station scan timer");
+    ESP_RETURN_ON_ERROR(
+        esp_event_handler_instance_register(
+            WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiStation::WifiEventHandler, this, &instance_any_id_),
+        TAG, "Register station events");
+    ESP_RETURN_ON_ERROR(
+        esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                            &WifiStation::IpEventHandler, this, &instance_got_ip_),
+        TAG, "Register station IP events");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Set station mode");
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Start station radio");
+    if (max_tx_power_ != 0) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(max_tx_power_));
+    }
+    return ESP_OK;
 }
 
 bool WifiStation::WaitForConnected(int timeout_ms) {
@@ -343,10 +352,18 @@ void WifiStation::StartConnect() {
         wifi_config.sta.failure_retry_cnt = failure_retry_cnt_;
     }
     wifi_config.sta.listen_interval = 10;
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-
     reconnect_count_ = 0;
-    ESP_ERROR_CHECK(esp_wifi_connect());
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+    if (err == ESP_OK) {
+        err = esp_wifi_connect();
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Station association failed: %s; scheduling a new scan",
+                 esp_err_to_name(err));
+        connect_queue_.clear();
+        esp_timer_start_once(timer_handle_, scan_current_interval_microseconds_);
+        UpdateScanInterval();
+    }
 }
 
 int8_t WifiStation::GetRssi() {
@@ -409,7 +426,7 @@ void WifiStation::SetPowerSaveLevel(WifiPowerSaveLevel level) {
             ESP_LOGI(TAG, "Setting WiFi power save level: PERFORMANCE (NONE)");
             break;
     }
-    ESP_ERROR_CHECK(esp_wifi_set_ps(ps_type));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(ps_type));
 }
 
 void WifiStation::UpdateScanInterval() {

@@ -2,11 +2,17 @@
 #define WIFI_BOARD_H
 
 #include "board.h"
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_timer.h>
 
 class WifiBoard : public Board {
+private:
+    std::atomic<bool> retry_saved_wifi_{false};
+    std::atomic<bool> timeout_work_pending_{false};
+    void ScheduleWifiRetry();
+
 protected:
     esp_timer_handle_t connect_timer_ = nullptr;
     bool in_config_mode_ = false;

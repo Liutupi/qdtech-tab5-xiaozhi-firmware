@@ -23,7 +23,8 @@ class Tab5PodcastPage {
 public:
     struct Callbacks {
         std::function<void()> back;
-        std::function<void()> refresh;
+        std::function<uint32_t()> refresh;
+        std::function<tab5_podcast::RefreshProgress()> refresh_progress;
         // Stream an episode's narrated audio. Returns false when playback could not start.
         std::function<bool(const std::string& url, const std::string& title)> play_url;
         // Play the episode's songs from index on (full songs resolved on the NAS).
@@ -35,6 +36,8 @@ public:
             toggle_favorite;
         std::function<void()> stop;
         std::function<void()> pause_resume;
+        std::function<void(int)> step_nas;
+        std::function<void()> toggle_nas;
         std::function<tab5_playback::Position(std::string_view)> playback_position;
         std::function<std::shared_ptr<LvglFont>()> text_font;  // full CJK font, may be null
     };
@@ -45,25 +48,27 @@ public:
     void Hide();
     bool IsVisible() const;
     void SetEpisodes(tab5_podcast::SharedEpisodes episodes);
-    void SetRefreshResult(bool ok, uint32_t poll_count);
     void SetPlayback(bool playing, const char* now_playing, bool paused = false,
                      bool requested = false);
     // Song title/artist and current lyric (or status) line while a track plays.
+    void SetSongRequestStatus(const char* message);
     void SetNowPlaying(const char* title, const char* artist, const char* line);
+    void SetNasTransport(bool active);
     void SetSongTrial(bool trial) {
         song_trial_ = trial;
         UpdateHero();
     }
     void Tick();
+    void Refresh(bool entering = false);
     nabo_radio::Mood StudioMood(const char* state) const;
 
 private:
     void Build();
     void SelectPane(int pane);
-    void Refresh();
     void RenderList();
     void RenderEpisode();
     void UpdateTranscript();
+    void UpdateRefresh();
     void BindFont();
     void SetStatus(const char* text, uint32_t color);
     void PlaySelected();
@@ -83,9 +88,10 @@ private:
     Callbacks callbacks_;
     lv_obj_t* root_ = nullptr;
     lv_obj_t* summary_ = nullptr;
+    lv_obj_t* back_label_ = nullptr;
     lv_obj_t* refresh_label_ = nullptr;
-    bool refreshing_ = false;
-    uint32_t last_poll_count_ = 0;
+    uint32_t refresh_request_id_ = 0;
+    tab5_podcast::RefreshState refresh_state_ = tab5_podcast::RefreshState::Complete;
     uint32_t refresh_started_ = 0;
     lv_obj_t* list_ = nullptr;
     lv_obj_t* episode_label_ = nullptr;
@@ -98,6 +104,9 @@ private:
     lv_obj_t* songs_button_ = nullptr;
     lv_obj_t* play_icon_ = nullptr;
     lv_obj_t* songs_icon_ = nullptr;
+    std::array<lv_obj_t*, 3> nas_buttons_{};
+    lv_obj_t* nas_toggle_ = nullptr;
+    bool nas_transport_ = false;
     int transport_mode_ = -1;
     int hero_mode_ = -1;
     std::array<lv_obj_t*, 3> pane_buttons_{};

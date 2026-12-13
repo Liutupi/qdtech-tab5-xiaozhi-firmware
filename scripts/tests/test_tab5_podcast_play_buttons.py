@@ -21,10 +21,70 @@ def method(source, name):
 
 @unittest.skipUnless(shutil.which("c++"), "C++ compiler required")
 class PodcastPlayButtonsTests(unittest.TestCase):
+    def test_nas_transport_preserves_studio_lyrics_and_restores_program_buttons(self):
+        source = (BOARD / "tab5_podcast_page.cc").read_text()
+        app = (BOARD / "tab5_native_apps.cc").read_text()
+        shortcut = app[app.index('button("NABO 电台"'):app.index('button("返回", 1130')]
+        self.assertIn("OpenPodcast()", shortcut)
+        self.assertNotIn("OpenRadio", shortcut)
+        harness = r'''
+#include <array>
+#include <cassert>
+#include <string>
+struct lv_obj_t { bool hidden = false; std::string text; };
+constexpr int LV_OBJ_FLAG_HIDDEN=1, LV_ANIM_OFF=0;
+constexpr unsigned kAmber=1, kText=2;
+unsigned lv_color_hex(unsigned c) { return c; }
+void lv_obj_set_style_text_color(lv_obj_t*, unsigned, int) {}
+void lv_obj_scroll_to_y(lv_obj_t*, int, int) {}
+void lv_obj_add_flag(lv_obj_t* obj,int) { obj->hidden = true; }
+void lv_obj_remove_flag(lv_obj_t* obj,int) { obj->hidden = false; }
+void lv_label_set_text(lv_obj_t* obj,const char* text) { obj->text = text; }
+const char* lv_label_get_text(lv_obj_t* obj) { return obj->text.c_str(); }
+struct Tab5PodcastPage {
+    lv_obj_t back, play, songs, prev, pause, next, title, meta, hero;
+    lv_obj_t* back_label_ = &back;
+    lv_obj_t *play_button_ = &play, *songs_button_ = &songs;
+    lv_obj_t *title_ = &title, *meta_ = &meta, *hero_ = &hero;
+    std::array<lv_obj_t*, 3> nas_buttons_{&prev, &pause, &next};
+    bool nas_transport_ = false, song_trial_ = true;
+    int transport_mode_ = 7, hero_mode_ = -1;
+    enum class PlaybackKind { Podcast };
+    PlaybackKind playback_kind_ = PlaybackKind::Podcast;
+    std::string now_title_ = "晴天", now_artist_ = "周杰伦", now_line_ = "当前歌词";
+    std::string episode_title_ = "本期节目", episode_detail_ = "节目说明";
+    int updates = 0;
+    void UpdateTransport() { ++updates; }
+    void UpdateHero();
+    void SetNasTransport(bool);
+};
+''' + method(source, "SetNasTransport") + method(source, "UpdateHero") + r'''
+int main() {
+    Tab5PodcastPage page;
+    page.SetNasTransport(true);
+    assert(page.play.hidden && page.songs.hidden);
+    assert(!page.prev.hidden && !page.pause.hidden && !page.next.hidden);
+    assert(page.title.text == "当前歌词" && page.meta.text == "NAS 歌曲库 · 晴天 · 周杰伦");
+    assert(page.back.text == "返回歌库" && page.updates == 1);
+    page.SetNasTransport(true);
+    assert(page.updates == 1);
+    page.SetNasTransport(false);
+    assert(!page.play.hidden && !page.songs.hidden);
+    assert(page.prev.hidden && page.pause.hidden && page.next.hidden);
+    assert(page.title.text == "本期节目" && page.back.text == "返回应用");
+}
+'''
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cpp, binary = root / "test.cc", root / "test"
+            cpp.write_text(harness)
+            subprocess.run(["c++", "-std=c++17", str(cpp), "-o", str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=10)
+
     def test_buttons_keep_narration_and_recommended_tracks_separate(self):
         source = (BOARD / "tab5_podcast_page.cc").read_text()
         handlers = "\n".join(method(source, name) for name in
-                             ["PlaySelected", "PlaySongs", "PlayTrack", "UpdatePlayLabels", "Refresh", "SetRefreshResult"])
+                             ["PlaySelected", "PlaySongs", "PlayTrack", "UpdatePlayLabels", "Refresh", "UpdateRefresh"])
         harness = r'''
 #include <algorithm>
 #include <cassert>
@@ -41,7 +101,8 @@ struct Tab5PodcastPage {
     std::function<bool(int,int,int)> play_track;
     std::function<void()> stop;
     std::function<void()> pause_resume;
-    std::function<void()> refresh;
+    std::function<uint32_t()> refresh;
+    std::function<tab5_podcast::RefreshProgress()> refresh_progress;
   } callbacks_;
   enum class PlaybackKind {None, Podcast, Songs, Favorites};
   PlaybackKind playback_kind_=PlaybackKind::None;
@@ -52,15 +113,16 @@ struct Tab5PodcastPage {
   lv_obj_t *play_label_=&podcast_label, *songs_label_=&songs_label;
   lv_obj_t refresh_label;
   lv_obj_t* refresh_label_=&refresh_label;
-  bool refreshing_=false;
-  unsigned last_poll_count_=0,refresh_started_=0;
+  unsigned refresh_request_id_=0,refresh_started_=0;
+  tab5_podcast::RefreshState refresh_state_=tab5_podcast::RefreshState::Complete;
+  void SetEpisodes(tab5_podcast::SharedEpisodes eps) {episodes_=eps;}
   std::string status, now_title_, now_artist_, now_line_;
   void UpdateTransport() {}
   void UpdateHero() {}
   void PlayFavorite(size_t) {}
   const tab5_podcast::EpisodeList& List() const {return *episodes_;}
   void SetStatus(const char* text,unsigned) {status=text;}
-  void Refresh(); void SetRefreshResult(bool,unsigned);
+  void Refresh(bool entering=false); void UpdateRefresh();
   void PlaySelected(); void PlaySongs(); void PlayTrack(size_t); void UpdatePlayLabels();
 };
 '''
@@ -79,18 +141,29 @@ int main() {
     assert(id==3 && count==2);++tracks;index=i;return true;};
   page.callbacks_.pause_resume=[&]{++stops;};
   int refreshes=0;
-  page.callbacks_.refresh=[&]{++refreshes;};
-  page.SetRefreshResult(true,5);
-  page.Refresh();page.Refresh();
-  assert(refreshes==1 && page.refresh_label.text=="刷新中…");
-  page.SetRefreshResult(true,5);assert(page.refreshing_);
-  page.SetRefreshResult(true,6);
-  assert(!page.refreshing_ && page.refresh_label.text=="刷新完成");
-  page.Refresh();page.SetRefreshResult(false,7);
-  assert(refreshes==2 && page.refresh_label.text=="刷新失败");
+  using State=tab5_podcast::RefreshState;
+  tab5_podcast::RefreshProgress state{0,State::Queued,list};
+  page.callbacks_.refresh=[&]{state.state=State::Queued;return state.request_id=++refreshes;};
+  page.callbacks_.refresh_progress=[&]{return state;};
+  page.Refresh(); page.Refresh();
+  assert(refreshes==1 && page.refresh_label.text=="等待刷新");
+  state.state=State::Fetching;page.UpdateRefresh();
+  assert(page.refresh_label.text=="刷新中…");
+  state.state=State::Retrying;page.UpdateRefresh();
+  assert(page.refresh_request_id_==1 && page.refresh_label.text=="自动重试中");
+  state.state=State::Complete;page.UpdateRefresh();
+  assert(page.refresh_request_id_==0 && page.refresh_label.text=="刷新完成");
+  page.Refresh();page.Refresh(true);
+  assert(refreshes==3 && page.refresh_request_id_==3);
+  state.request_id=2;state.state=State::Complete;page.UpdateRefresh();
+  assert(page.refresh_request_id_==3 && page.refresh_label.text=="等待刷新");
+  state.request_id=3;state.state=State::WaitingForMemory;page.UpdateRefresh();
+  assert(page.refresh_label.text=="等待可用内存");
   page.playing_=true;page.status="播放中";
-  page.Refresh();page.SetRefreshResult(true,8);
-  assert(page.status=="播放中");page.playing_=false;
+  state.state=State::WaitingForPlayback;page.UpdateRefresh();
+  assert(page.refresh_label.text=="播放后刷新" && page.status=="播放中");
+  state.state=State::Complete;page.UpdateRefresh();
+  assert(page.status=="播放中" && page.refresh_request_id_==0);page.playing_=false;
 
   page.PlaySelected();
   assert(urls==0 && tracks==0 && page.status.find("尚未上传")!=std::string::npos);

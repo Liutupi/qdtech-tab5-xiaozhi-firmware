@@ -71,6 +71,9 @@ public:
     bool dial_dragging_ = false;
     unsigned tune_due_ms_ = 0;
     bool radio_song_ = false;
+    bool radio_nas_transport_ = false;
+    bool LibraryTransportActive() const { return false; }
+    void RefreshTuner() {}
     uint32_t radio_state_color_ = 0;
     int radio_current_ = -1;
     std::string radio_link_state_;

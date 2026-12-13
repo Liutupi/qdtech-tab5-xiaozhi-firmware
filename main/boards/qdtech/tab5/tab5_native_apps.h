@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -38,6 +39,9 @@ public:
         std::function<void(int)> set_volume;
         std::function<void()> start_radio;
         std::function<void()> radio_play_pause;
+        std::function<bool()> library_ended;
+        std::function<void(tab5_muse::LibraryItem, tab5_muse::Inbox::LibraryCallback)> library_play;
+        std::function<bool()> nas_music;
         std::function<bool()> radio_play_requested;
         std::function<bool()> radio_is_paused;
         std::function<void()> radio_stop;
@@ -93,6 +97,12 @@ public:
     }
     void OpenApps();
     void OpenSettings();
+    void OpenLibrary();
+    using VersionPicked = std::function<void(const tab5_muse::LibraryItem&)>;
+    void OpenLibraryVersions(const std::string& title, const std::string& artist,
+                             VersionPicked pick);
+    bool SetPodcastSongRequestStatus(const char* message);
+    bool IsLibraryVisible() const;
     void OpenRadio(bool start_playback = true);
     void OpenNes();
     void OpenIr();
@@ -142,6 +152,41 @@ private:
     lv_obj_t* radio_page_ = nullptr;
     lv_obj_t* game_page_ = nullptr;
     lv_obj_t* muse_page_ = nullptr;
+    lv_obj_t *library_page_ = nullptr, *library_list_ = nullptr, *library_title_ = nullptr;
+    lv_obj_t *library_artist_ = nullptr, *library_transport_status_ = nullptr;
+    lv_obj_t *library_status_ = nullptr, *library_now_ = nullptr, *library_lyric_ = nullptr;
+    lv_obj_t* library_candidates_ = nullptr;
+    lv_obj_t *library_input_ = nullptr, *library_keys_ = nullptr, *library_play_button_ = nullptr;
+    std::mutex library_mutex_;
+    std::unique_ptr<tab5_muse::LibraryResult> library_pending_;
+    uint32_t library_generation_ = 0;
+    tab5_muse::LibraryQuery library_query_{tab5_muse::LibraryOp::Categories};
+    std::vector<tab5_muse::LibraryItem> library_items_;
+    tab5_muse::LibraryItem library_selected_;
+    int library_total_ = 0, library_index_ = -1;
+    bool library_busy_ = false, library_end_ = false;
+    void BuildLibrary();
+    void LoadLibrary(tab5_muse::LibraryQuery query);
+    void PlayLibraryItem(int index);
+    void PublishLibrary(uint32_t generation, tab5_muse::LibraryResult result);
+    void TickLibrary();
+    void RenderLibrary();
+    void LibraryBack();
+    void ShowLibraryKeys(bool visible);
+    void FilterLibrary(bool by_album);
+    void StepLibrary(int delta);
+    void ToggleLibraryPlayback();
+    enum class LibraryRequest { Browse, Play, QueuePage };
+    VersionPicked library_version_picked_;
+    LibraryRequest library_request_ = LibraryRequest::Browse;
+    tab5_muse::LibraryQuery library_queue_query_{tab5_muse::LibraryOp::Categories};
+    std::vector<tab5_muse::LibraryItem> library_queue_;
+    int library_queue_index_ = -1, library_queue_total_ = 0;
+    int library_next_offset_ = 0, library_next_index_ = 0;
+    std::string library_current_id_;
+    void PlayQueuedLibraryItem(int index);
+    void RefreshLibraryRows();
+    bool LibraryTransportActive() const;
     lv_obj_t* muse_entry_label_ = nullptr;
     // NABO 每日推送, inside muse_page_. Its pushed text uses the theme's full CJK font; the
     // owner is swapped only while the page is about to rebuild every label.
@@ -218,6 +263,7 @@ private:
     lv_obj_t* radio_strip_tag_ = nullptr;
     lv_obj_t* radio_bands_ = nullptr;
     lv_obj_t* radio_dial_ = nullptr;
+    bool radio_nas_transport_ = false;
     lv_obj_t* radio_prev_name_ = nullptr;
     lv_obj_t* radio_next_name_ = nullptr;
     lv_obj_t* radio_count_ = nullptr;

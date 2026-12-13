@@ -3,12 +3,14 @@
 #include "tab5_playback_buffer.h"
 #include "nabo_song_favorites.h"
 #include "tab5_net_gate.h"
+#include "tab5_nas_prefetch.h"
 #include "tab5_podcast_transcript.h"
 
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_http_client.h>
 #include <esp_log.h>
+#include <esp_random.h>
 #include <esp_timer.h>
 #include <cJSON.h>
 
@@ -16,6 +18,7 @@
 #include <array>
 #include <memory>
 #include <type_traits>
+#include <utility>
 
 #include "application.h"
 #include "board.h"
@@ -44,15 +47,15 @@ constexpr int kFirstPollDelayMs = 20000;  // let Wi-Fi and the XiaoZhi session s
 // A second episode snapshot overlaps the response, cJSON tree and cached snapshot.
 // Music's decoder/ring already consumes most of this space. Keep polling music
 // commands, but defer the large inbox/podcast refresh until playback is idle.
-bool CanRefreshPodcasts(size_t working_bytes = 768 * 1024,
-                        size_t largest_bytes = 2 * kMaxPodcastBytes) {
+bool CanRefreshPodcasts(size_t working_bytes = 384 * 1024,
+                        size_t largest_bytes = 96 * 1024) {
     return !Application::GetInstance().IsExternalAudioActive() &&
            heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >= working_bytes &&
            heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM) >= largest_bytes;
 }
 
-std::string HttpGetDirect(const std::string& url, int* status_out, size_t max_bytes,
-                          int timeout_ms) {
+std::string HttpGetDirect(const std::string& url, int* status_out, size_t max_bytes, int timeout_ms,
+                          bool revalidate = false) {
     *status_out = 0;
     auto network = Board::GetInstance().GetNetwork();
     if (!network)
@@ -62,22 +65,30 @@ std::string HttpGetDirect(const std::string& url, int* status_out, size_t max_by
         return {};
     http->SetTimeout(timeout_ms);
     http->SetHeader("Accept", "application/json");
+    if (revalidate)
+        http->SetHeader("Cache-Control", "no-cache");
     if (!http->Open("GET", url))
         return {};
     const auto status = http->GetStatusCode();
     *status_out = status ? *status : 0;
     std::string body;
-    if (*status_out == 200 && http->GetBodyLength() <= max_bytes) {
-        char buffer[1024];
-        while (body.size() <= max_bytes) {
-            auto read = http->Read(buffer, sizeof(buffer));
-            if (!read || *read == 0)
-                break;
-            if (body.size() + *read > max_bytes) {
-                body.clear();
-                break;
+    if (*status_out == 200) {
+        const size_t length = http->GetBodyLength();  // zero for a chunked response
+        if (length <= max_bytes) {
+            char buffer[1024];
+            for (;;) {
+                auto read = http->Read(buffer, sizeof(buffer));
+                if (!read || size_t(*read) > max_bytes - body.size()) {
+                    body.clear();
+                    break;
+                }
+                if (*read == 0) {
+                    if (length && body.size() != length)
+                        body.clear();
+                    break;
+                }
+                body.append(buffer, *read);
             }
-            body.append(buffer, *read);
         }
     }
     http->Close();
@@ -181,13 +192,14 @@ RelayDnsCache ParseRelayDns(const std::string& host, const std::string& body, in
     return cache;
 }
 
-std::string HttpGetByAddress(const std::string& url, const std::string& host, const std::string& ip,
-                             int* status_out, size_t max_bytes, int timeout_ms) {
+std::string HttpGetSdk(const std::string& url, const std::string& host, const std::string& ip,
+                       int* status_out, size_t max_bytes, int timeout_ms, bool revalidate) {
     *status_out = 0;
-    const std::string numeric_url = "https://" + ip + url.substr(8 + host.size());
+    const std::string endpoint = ip.empty() ? url : "https://" + ip + url.substr(8 + host.size());
     esp_http_client_config_t config = {};
-    config.url = numeric_url.c_str();
-    config.common_name = host.c_str();  // certificate hostname check AND TLS SNI
+    config.url = endpoint.c_str();
+    if (!ip.empty())
+        config.common_name = host.c_str();  // original certificate identity and TLS SNI
     config.crt_bundle_attach = esp_crt_bundle_attach;
     config.timeout_ms = timeout_ms;
     config.disable_auto_redirect = true;
@@ -199,8 +211,11 @@ std::string HttpGetByAddress(const std::string& url, const std::string& host, co
         esp_http_client_init(&config), cleanup);
     if (!client)
         return {};
-    esp_http_client_set_header(client.get(), "Host", host.c_str());
+    if (!ip.empty())
+        esp_http_client_set_header(client.get(), "Host", host.c_str());
     esp_http_client_set_header(client.get(), "Accept", "application/json");
+    if (revalidate)
+        esp_http_client_set_header(client.get(), "Cache-Control", "no-cache");
     if (esp_http_client_open(client.get(), 0) != ESP_OK ||
         esp_http_client_fetch_headers(client.get()) < 0)
         return {};
@@ -220,15 +235,15 @@ std::string HttpGetByAddress(const std::string& url, const std::string& host, co
 }
 
 std::string HttpGet(const std::string& url, int* status_out, size_t max_bytes = kMaxJsonBytes,
-                    int timeout_ms = kTimeoutMs) {
+                    int timeout_ms = kTimeoutMs, bool revalidate = false) {
     std::lock_guard<std::mutex> gate(tab5_net::TransferGate());
     *status_out = 0;
     const std::string host = TunnelHost(url);
     const int64_t now = esp_timer_get_time();
     auto try_addresses = [&]() -> std::string {
         for (size_t i = 0; i < relay_dns_cache.count; ++i) {
-            auto body = HttpGetByAddress(url, host, relay_dns_cache.addresses[i].ip, status_out,
-                                         max_bytes, timeout_ms);
+            auto body = HttpGetSdk(url, host, relay_dns_cache.addresses[i].ip, status_out,
+                                   max_bytes, timeout_ms, revalidate);
             if (*status_out != 0) {
                 if (*status_out == 200) {
                     std::lock_guard<std::mutex> lock(relay_connection_mutex);
@@ -249,7 +264,14 @@ std::string HttpGet(const std::string& url, int* status_out, size_t max_bytes = 
             return body;
         relay_dns_cache = {};
     }
-    auto body = HttpGetDirect(url, status_out, max_bytes, timeout_ms);
+    // Fresh relay JSON uses the SDK's complete-response reader on custom domains.
+    // Retry a dropped connection once on the same URL with the board transport.
+    if (revalidate && host.empty() && url.rfind("https://", 0) == 0) {
+        auto body = HttpGetSdk(url, {}, {}, status_out, max_bytes, timeout_ms, true);
+        if (*status_out != 0 && (*status_out != 200 || !body.empty()))
+            return body;
+    }
+    auto body = HttpGetDirect(url, status_out, max_bytes, timeout_ms, revalidate);
     if (*status_out != 0 || host.empty())
         return body;
     int dns_status = 0;
@@ -262,6 +284,16 @@ std::string HttpGet(const std::string& url, int* status_out, size_t max_bytes = 
     if (*status_out == 200)
         ESP_LOGI(TAG, "relay recovered through HTTPS DNS (%u bytes)", unsigned(body.size()));
     return body;
+}
+
+// A periodic command poll can wait until the next tick. The SDK applies its
+// timeout to TCP connect as well as reads, including the optional plain LAN probe.
+std::string GetMusicCommandJson(const std::string& url, int* status, int timeout_ms) {
+    if (!TunnelHost(url).empty())
+        return HttpGet(url, status, kMaxJsonBytes, timeout_ms, true);
+    std::lock_guard<std::mutex> gate(tab5_net::TransferGate());
+    *status = 0;
+    return HttpGetSdk(url, {}, {}, status, kMaxJsonBytes, timeout_ms, true);
 }
 
 std::string JsonString(cJSON* object, const char* key) {
@@ -332,6 +364,35 @@ void Inbox::RequestRefresh() {
         xTaskNotifyGive(task_);
 }
 
+uint32_t Inbox::RequestPodcastRefresh() {
+    uint32_t id;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!task_)
+            return 0;
+        if (++podcast_request_id_ == 0)
+            ++podcast_request_id_;
+        id = podcast_request_id_;
+        podcast_refresh_state_ = tab5_podcast::RefreshState::Queued;
+        podcast_refresh_requested_ = true;
+    }
+    xTaskNotifyGive(task_);
+    return id;
+}
+
+tab5_podcast::RefreshProgress Inbox::PodcastRefreshProgress() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return {podcast_request_id_, podcast_refresh_state_, snapshot_.episodes};
+}
+
+void Inbox::SetPodcastRefreshState(uint32_t request_id, tab5_podcast::RefreshState state) {
+    if (!request_id)
+        return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (request_id == podcast_request_id_)
+        podcast_refresh_state_ = state;
+}
+
 void Inbox::ResolveTrack(int episode, int index, TrackCallback done) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -339,11 +400,22 @@ void Inbox::ResolveTrack(int episode, int index, TrackCallback done) {
         track_title_.clear();
         track_artist_.clear();
         track_song_id_.clear();
+        if (snapshot_.episodes && index >= 0) {
+            for (const auto& entry : *snapshot_.episodes) {
+                if (entry.id == episode && size_t(index) < entry.tracks.size()) {
+                    const auto& song = entry.tracks[index];
+                    track_title_.assign(song.title.data(), song.title.size());
+                    track_artist_.assign(song.artist.data(), song.artist.size());
+                    break;
+                }
+            }
+        }
         track_episode_ = episode;
         track_index_ = index;
         track_done_ = std::move(done);
     }
-    RequestRefresh();
+    if (task_)
+        xTaskNotifyGive(task_);
 }
 
 void Inbox::ResolveSong(const std::string& title, const std::string& artist,
@@ -358,7 +430,8 @@ void Inbox::ResolveSong(const std::string& title, const std::string& artist,
         track_song_id_ = song_id;
         track_done_ = std::move(done);
     }
-    RequestRefresh();
+    if (task_)
+        xTaskNotifyGive(task_);
 }
 
 namespace {
@@ -379,8 +452,153 @@ std::string SongQueryEscape(const std::string& text) {
 }
 }  // namespace
 
-// Inbox task: the NAS looks the song up on NetEase (a few seconds), so allow a
-// longer timeout than the regular polls.
+void Inbox::RequestLibrary(LibraryQuery query, LibraryCallback done) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (query.op == LibraryOp::Lyrics) {
+            library_lyrics_query_ = std::move(query);
+            library_lyrics_callback_ = std::move(done);
+        } else {
+            if (query.op == LibraryOp::Resolve)
+                library_lyrics_callback_ = {};
+            library_query_ = std::move(query);
+            library_callback_ = std::move(done);
+        }
+    }
+    if (task_)
+        xTaskNotifyGive(task_);
+}
+
+void Inbox::ServeLibraryRequest() {
+    LibraryQuery q{LibraryOp::Categories};
+    LibraryCallback done;
+    std::string endpoint, host;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (library_callback_) {
+            done = std::exchange(library_callback_, {});
+            q = std::move(library_query_);
+        } else if (library_lyrics_callback_) {
+            done = std::exchange(library_lyrics_callback_, {});
+            q = std::move(library_lyrics_query_);
+        } else {
+            return;
+        }
+        endpoint = snapshot_.url;
+        host = snapshot_.host;
+    }
+    done(FetchLibrary(q, std::move(endpoint), host));
+}
+
+LibraryResult Inbox::FetchLibrary(const LibraryQuery& q, std::string endpoint,
+                                  const std::string& host) {
+    LibraryResult result;
+    if (endpoint.empty()) {
+        endpoint = "http://" + host + "/tab5/local";
+    } else {
+        const auto path = endpoint.find("/inbox/");
+        if (path == std::string::npos) {
+            return result;
+        }
+        endpoint.replace(path, 7, "/local/");
+    }
+    switch (q.op) {
+        case LibraryOp::Categories:
+            endpoint += "/categories";
+            break;
+        case LibraryOp::Browse:
+            endpoint += "/browse?offset=" + std::to_string(q.offset) + "&limit=20";
+            break;
+        case LibraryOp::Search:
+            endpoint += "/search";
+            break;
+        case LibraryOp::Resolve:
+            endpoint += "/resolve";
+            break;
+        case LibraryOp::Lyrics:
+            endpoint += "/lyrics";
+            break;
+    }
+    bool has_query = q.op == LibraryOp::Browse;
+    auto append = [&](const char* key, const std::string& value) {
+        if (value.empty())
+            return;
+        endpoint += has_query ? '&' : '?';
+        has_query = true;
+        endpoint += std::string(key) + "=" + SongQueryEscape(value);
+    };
+    append("category", q.category);
+    append("title", q.title);
+    append("artist", q.artist);
+    append("album", q.album);
+    append("version", q.version);
+    append("local_id", q.id);
+    const auto body = HttpGet(endpoint, &result.status, 32 * 1024, 5000, true);
+    std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
+        body.empty() ? nullptr : cJSON_ParseWithLength(body.data(), body.size()), cJSON_Delete);
+    auto* data = root.get();
+    // The shared HTTP reader retains the status but drops non-200 bodies.
+    if (q.op == LibraryOp::Resolve && result.status == 409)
+        result.code = "local_ambiguous";
+    auto bounded = [](cJSON* obj, const char* key, size_t size) {
+        auto value = JsonString(obj, key);
+        return value.size() <= size ? value : std::string();
+    };
+    auto number = [](cJSON* obj, const char* key) {
+        auto* value = cJSON_GetObjectItemCaseSensitive(obj, key);
+        return cJSON_IsNumber(value) ? std::max(0, value->valueint) : 0;
+    };
+    auto read_item = [&](cJSON* value) {
+        return LibraryItem{bounded(value, "local_id", 160), bounded(value, "title", 256),
+                           bounded(value, "artist", 192),   bounded(value, "album", 256),
+                           bounded(value, "version", 160),  0};
+    };
+    if (cJSON_IsObject(data)) {
+        if (result.code.empty())
+            result.code = bounded(data, "code", 64);
+        result.ok = result.status == 200 && cJSON_IsTrue(cJSON_GetObjectItem(data, "ok"));
+        result.total = number(data, "total");
+        result.offset = number(data, "offset");
+        if (result.ok && q.op == LibraryOp::Resolve) {
+            const auto item = read_item(data);
+            result.url = bounded(data, "url", 2048);
+            result.id = item.id;
+            result.ok =
+                !item.id.empty() && !item.title.empty() && (q.id.empty() || item.id == q.id) &&
+                (result.url.rfind("https://", 0) == 0 || result.url.rfind("http://", 0) == 0);
+            result.items.push_back(item);
+        } else if (result.ok && q.op == LibraryOp::Lyrics) {
+            result.id = bounded(data, "local_id", 160);
+            result.ok = !q.id.empty() && result.id == q.id;
+            if (result.ok && cJSON_IsTrue(cJSON_GetObjectItem(data, "has_lyrics")))
+                result.lrc = bounded(data, "lrc", 16 * 1024);
+        } else if (result.ok) {
+            const bool categories = q.op == LibraryOp::Categories;
+            auto* list = cJSON_GetObjectItem(data, categories ? "categories" : "items");
+            result.ok =
+                cJSON_IsArray(list) && (q.op != LibraryOp::Browse || result.offset == q.offset);
+            const cJSON* row = nullptr;
+            cJSON_ArrayForEach (row, list) {
+                if (!result.ok || result.items.size() >= (q.op == LibraryOp::Browse ? 20 : 50))
+                    break;
+                auto* obj = const_cast<cJSON*>(row);
+                if (categories) {
+                    auto name = bounded(obj, "name", 192);
+                    if (!name.empty())
+                        result.items.push_back(
+                            {{}, std::move(name), {}, {}, {}, number(obj, "count")});
+                } else {
+                    auto item = read_item(obj);
+                    if (!item.title.empty() && !item.id.empty())
+                        result.items.push_back(std::move(item));
+                }
+            }
+        }
+    }
+    return result;
+}
+
+// Inbox task: try an exact library match before asking the online resolver.
 void Inbox::ServeTrackRequest() {
     int episode = 0, index = 0;
     std::string url, host, title, artist, song_id;
@@ -399,34 +617,69 @@ void Inbox::ServeTrackRequest() {
         url = snapshot_.url;
         host = snapshot_.host;
     }
+    ResolvedTrack track;
+    track.episode = episode;
+    track.index = index;
+    track.title = title;
+    track.artist = artist;
+    if (!title.empty()) {
+        LibraryQuery query{};
+        query.op = LibraryOp::Resolve;
+        query.title = title;
+        query.artist = artist;
+        auto local = FetchLibrary(query, url, host);
+        if (local.ok && !local.items.empty()) {
+            track.ok = true;
+            track.http_status = local.status;
+            track.local_id = std::move(local.id);
+            track.title = std::move(local.items.front().title);
+            track.artist = std::move(local.items.front().artist);
+            track.url = std::move(local.url);
+        } else if (local.status == 409 || local.status == 401 || local.status == 403 ||
+                   local.status == 429) {
+            track.http_status = local.status;
+            track.error_code = std::move(local.code);
+        }
+        if (track.http_status != 0) {
+            ESP_LOGI(TAG, "song lookup source=NAS http=%d episode=%d index=%d", local.status,
+                     episode, index);
+            if (done)
+                done(track);
+            return;
+        }
+        track.local_missing = local.status == 404;
+    }
+    const bool episode_track = episode > 0;
+    const char* route = episode_track ? "/track" : "/song";
     std::string endpoint;
     if (url.empty()) {
-        endpoint =
-            "http://" + host + (title.empty() ? "/tab5/podcast/track" : "/tab5/podcast/song");
+        endpoint = "http://" + host + "/tab5/podcast" + route;
     } else {
         const auto path = url.find("/inbox/");
-        if (path == std::string::npos)
+        if (path == std::string::npos) {
+            if (done)
+                done(track);
             return;
+        }
         endpoint = url;
         endpoint.replace(path, 7, "/podcast/");
-        endpoint += title.empty() ? "/track" : "/song";
+        endpoint += route;
     }
     int status = 0;
     const std::string query =
-        title.empty() ? "?episode=" + std::to_string(episode) + "&index=" + std::to_string(index)
+        episode_track ? "?episode=" + std::to_string(episode) + "&index=" + std::to_string(index)
                       : "?title=" + SongQueryEscape(title) + "&artist=" + SongQueryEscape(artist) +
                             (song_id.empty() ? "" : "&id=" + SongQueryEscape(song_id));
-    const std::string body = HttpGet(endpoint + query, &status, 8 * 1024, 20000);
+    const std::string body = HttpGet(endpoint + query, &status, 8 * 1024, 20000, true);
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
         body.empty() ? nullptr : cJSON_ParseWithLength(body.data(), body.size()), cJSON_Delete);
-    ResolvedTrack track;
     track.http_status = status;
-    track.episode = episode;
-    track.index = index;
     if (cJSON_IsObject(root.get())) {
         auto* count = cJSON_GetObjectItem(root.get(), "count");
         track.count = cJSON_IsNumber(count) ? count->valueint : 0;
-        track.title = JsonString(root.get(), "title");
+        const auto resolved_title = JsonString(root.get(), "title");
+        if (!resolved_title.empty())
+            track.title = resolved_title;
         track.artist = JsonString(root.get(), "artist");
         track.url = JsonString(root.get(), "url");
         track.song_id = JsonString(root.get(), "song_id");
@@ -435,13 +688,13 @@ void Inbox::ServeTrackRequest() {
         track.ok = status == 200 && cJSON_IsTrue(cJSON_GetObjectItem(root.get(), "ok")) &&
                    (track.url.rfind("https://", 0) == 0 || track.url.rfind("http://", 0) == 0) &&
                    track.url.size() <= 1200 &&
-                   nabo_song_favorites::TextValid(track.title, 256, false) &&
+                   nabo_song_favorites::TextValid(resolved_title, 256, false) &&
                    nabo_song_favorites::TextValid(track.artist, 192, true) &&
                    nabo_song_favorites::IdValid(track.song_id) &&
                    (song_id.empty() || song_id == track.song_id);
     }
-    ESP_LOGI(TAG, "%s track %d/%d %s (http %d)", title.empty() ? "podcast" : "favorite", episode,
-             index, track.ok ? "ok" : "unavailable", status);
+    ESP_LOGI(TAG, "%s track %d/%d %s (http %d) title=%s", episode_track ? "podcast" : "named",
+             episode, index, track.ok ? "ok" : "unavailable", status, title.c_str());
     if (done)
         done(track);
 }
@@ -467,9 +720,12 @@ Snapshot Inbox::Current() {
 }
 
 void Inbox::SetHost(const std::string& host) {
+    std::string next_host = host.empty() ? kDefaultHost : host;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        snapshot_.host = host.empty() ? kDefaultHost : host;
+        if (snapshot_.url.empty() && snapshot_.host != next_host)
+            minimum_podcast_id_ = 0;
+        snapshot_.host = std::move(next_host);
         Settings settings("museinbox", true);
         settings.SetString("host", snapshot_.host);
     }
@@ -487,6 +743,8 @@ bool Inbox::SetUrl(const std::string& value) {
         return false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (snapshot_.url != url)
+            minimum_podcast_id_ = 0;
         snapshot_.url = url;
         failures_ = 0;
         Settings settings("museinbox", true);
@@ -534,7 +792,10 @@ bool Inbox::Discover() {
         return false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (snapshot_.url != url)
+            return false;
         snapshot_.url = fresh;
+        minimum_podcast_id_ = 0;
         SaveLater("url", fresh);
     }
     ESP_LOGI(TAG, "discovery: relay moved to %s", host.c_str());
@@ -561,35 +822,55 @@ void Inbox::ReportLanFailure() {
                  int(kLanRetryUs / 1000000));
 }
 
+bool Inbox::HasPlaybackRequest() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return track_pending_ || library_callback_ || library_lyrics_callback_;
+}
+
 void Inbox::TaskEntry(void* arg) { static_cast<Inbox*>(arg)->Run(); }
 
 void Inbox::Run() {
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(kFirstPollDelayMs));
-    // The inbox/podcast poll runs on a wall-clock interval: each tunnel request
-    // costs ~3 s of TLS setup, so counting music polls stretched it to ~5 min.
-    int64_t last_poll_us = 0;
-    bool refresh = true;
-    bool poll_due = true;
+    int64_t inbox_due_us = 0;
+    int64_t podcast_due_us = 0;
     while (true) {
-        // A pending track lookup (user tapped play) goes first; it is not a reason
-        // to re-poll the inbox.
-        bool track_wake = false;
-        bool requested = false;
+        using tab5_podcast::RefreshState;
+        bool refresh_inbox, refresh_podcast;
+        uint32_t request_id;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            track_wake = track_pending_;
-            requested = refresh_requested_;
-            refresh_requested_ = false;
+            refresh_inbox = std::exchange(refresh_requested_, false);
+            refresh_podcast = std::exchange(podcast_refresh_requested_, false);
+            request_id = podcast_refresh_state_ == RefreshState::Complete ? 0 : podcast_request_id_;
         }
         ServeTrackRequest();
+        ServeLibraryRequest();
         const int64_t now = esp_timer_get_time();
-        poll_due = poll_due || requested || (refresh && !track_wake) ||
-                   now - last_poll_us >= int64_t(kPollSeconds) * 1000000;
-        if (poll_due && CanRefreshPodcasts()) {
-            Poll();
-            last_poll_us = esp_timer_get_time();
-            poll_due = false;
+        if (refresh_inbox)
+            inbox_due_us = now;
+        if (refresh_podcast)
+            podcast_due_us = now;
+        if (now >= podcast_due_us) {
+            if (CanRefreshPodcasts()) {
+                SetPodcastRefreshState(request_id, RefreshState::Fetching);
+                const bool ok = PollPodcasts();
+                SetPodcastRefreshState(request_id,
+                                       ok ? RefreshState::Complete : RefreshState::Retrying);
+                podcast_due_us = esp_timer_get_time() + int64_t(ok ? kPollSeconds : 8) * 1000000;
+            } else if (request_id) {
+                const bool playing = Application::GetInstance().IsExternalAudioActive();
+                SetPodcastRefreshState(request_id, playing ? RefreshState::WaitingForPlayback
+                                                           : RefreshState::WaitingForMemory);
+            }
         }
+        if (HasPlaybackRequest())
+            continue;
+        if (now >= inbox_due_us && !Application::GetInstance().IsExternalAudioActive()) {
+            Poll();
+            inbox_due_us = esp_timer_get_time() + int64_t(kPollSeconds) * 1000000;
+        }
+        if (HasPlaybackRequest())
+            continue;
         PollMusic();
         const bool audio_active = Application::GetInstance().IsExternalAudioActive();
         const int music_wait_ms =
@@ -598,7 +879,7 @@ void Inbox::Run() {
                       tab5_playback::PublishedOutputStarted().load(std::memory_order_relaxed),
                       tab5_playback::PublishedBufferedBytes().load(std::memory_order_relaxed))
                 : kMusicPollMs;
-        refresh = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(music_wait_ms)) > 0;
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(music_wait_ms));
     }
 }
 
@@ -610,6 +891,8 @@ bool Inbox::PollMusic() {
         url = snapshot_.url;
         last_id = last_music_id_;
     }
+    if (!url.empty() && tab5_nas_prefetch::defer_tunnel_poll.load(std::memory_order_relaxed))
+        return true;
     std::string endpoint;
     if (url.empty()) {
         endpoint = "http://" + host + "/tab5/music";
@@ -644,7 +927,7 @@ bool Inbox::PollMusic() {
     int status = 0;
     std::string body;
     auto take_lan = [&]() {
-        body = HttpGet("http://" + host + "/tab5/music", &status, kMaxJsonBytes, kLanTimeoutMs);
+        body = GetMusicCommandJson("http://" + host + "/tab5/music", &status, kLanTimeoutMs);
         const bool ok = status == 200 && !body.empty() && body.front() == '{';
         if (ok) {
             MarkLanOk();
@@ -664,7 +947,7 @@ bool Inbox::PollMusic() {
     if (!got && route == tab5_playback::MusicPollRoute::LanOnly)
         return false;
     if (!got) {
-        body = HttpGet(endpoint, &status);
+        body = GetMusicCommandJson(endpoint, &status, kTimeoutMs);
     }
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
         body.empty() ? nullptr : cJSON_ParseWithLength(body.data(), body.size()), cJSON_Delete);
@@ -718,7 +1001,7 @@ void Inbox::PollNabo(const std::string& url) {
     for (int page = 0; more && page < 5; ++page) {
         int status = 0;
         const std::string body =
-            HttpGet(endpoint + std::to_string(store.Since()), &status, 160 * 1024, 8000);
+            HttpGet(endpoint + std::to_string(store.Since()), &status, 160 * 1024, 8000, true);
         const bool ok = status == 200 && !body.empty();
         store.SetOnline(ok);
         if (!ok) {
@@ -734,13 +1017,17 @@ bool Inbox::FetchPodcasts(const std::string& endpoint, tab5_podcast::EpisodeList
     if (!CanRefreshPodcasts())
         return false;
     int status = 0;
-    std::string body =
-        HttpGet(endpoint + "?limit=" + std::to_string(kPodcastLimit), &status, kMaxPodcastBytes);
+    // Avoid the original feed URL, which can return an older list through the tunnel.
+    const std::string request = endpoint + "?limit=" + std::to_string(kPodcastLimit) +
+                                "&refresh=" + std::to_string(esp_random());
+    std::string body = HttpGet(request, &status, kMaxPodcastBytes, 8000, /*revalidate=*/true);
     // Playback may have started while HTTP was in flight. Do not parse/copy the
     // large feed into the playback working set in that case.
     if (!CanRefreshPodcasts())
         return false;
     const size_t body_bytes = body.size();
+    if (!CanRefreshPodcasts(2 * body_bytes + 256 * 1024, body_bytes + 1))
+        return false;
     std::unique_ptr<cJSON, decltype(&cJSON_Delete)> root(
         body.empty() ? nullptr : cJSON_ParseWithLength(body.data(), body.size()), cJSON_Delete);
     auto* list = root ? cJSON_GetObjectItem(root.get(), "episodes") : nullptr;
@@ -755,6 +1042,8 @@ bool Inbox::FetchPodcasts(const std::string& endpoint, tab5_podcast::EpisodeList
         ESP_LOGW(TAG, "podcast refresh deferred: playback or low PSRAM");
         return false;
     }
+    const auto advertised = cJSON_GetObjectItem(root.get(), "latest_id");
+    const int latest_id = cJSON_IsNumber(advertised) ? advertised->valueint : 0;
     const auto text = [](cJSON* object, const char* key) -> std::string_view {
         const auto* value = cJSON_GetObjectItem(object, key);
         return cJSON_IsString(value) && value->valuestring ? value->valuestring : "";
@@ -766,7 +1055,7 @@ bool Inbox::FetchPodcasts(const std::string& endpoint, tab5_podcast::EpisodeList
         if (Application::GetInstance().IsExternalAudioActive())
             return false;
         auto* id = cJSON_GetObjectItem(item, "id");
-        if (!cJSON_IsNumber(id) || out->size() >= size_t(kPodcastLimit))
+        if (!cJSON_IsNumber(id) || id->valueint <= 0 || out->size() >= size_t(kPodcastLimit))
             continue;
         tab5_podcast::Episode e;
         e.id = id->valueint;
@@ -794,7 +1083,54 @@ bool Inbox::FetchPodcasts(const std::string& endpoint, tab5_podcast::EpisodeList
         }
         out->push_back(std::move(e));
     }
+    std::sort(out->begin(), out->end(), [](const auto& a, const auto& b) { return a.id > b.id; });
+    const int parsed_latest = out->empty() ? 0 : out->front().id;
+    if ((latest_id > 0 && parsed_latest != latest_id) ||
+        (out->empty() && cJSON_GetArraySize(list) > 0)) {
+        ESP_LOGW(TAG, "podcast list incomplete (latest %d, parsed %d)", latest_id, parsed_latest);
+        return false;
+    }
     return true;
+}
+
+bool Inbox::PollPodcasts() {
+    std::string url, host;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        url = snapshot_.url;
+        host = snapshot_.host;
+    }
+    std::string endpoint;
+    if (url.empty() && !host.empty())
+        endpoint = "http://" + host + "/tab5/podcast";
+    else if (const auto path = url.find("/inbox/"); path != std::string::npos) {
+        endpoint = url;
+        endpoint.replace(path, 7, "/podcast/");
+    }
+    auto episodes = tab5_podcast::MakeEpisodes();
+    bool ok = !endpoint.empty() && FetchPodcasts(endpoint, episodes.get());
+    Snapshot copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const int latest = episodes->empty() ? 0 : episodes->front().id;
+        // Keep the last good list on partial or older responses.
+        ok = ok && snapshot_.host == host && snapshot_.url == url &&
+             latest >= std::max(snapshot_.podcast_latest_id, minimum_podcast_id_);
+        if (ok) {
+            snapshot_.podcast_latest_id = latest;
+            if (!snapshot_.episodes || !tab5_podcast::SameEpisodes(*snapshot_.episodes, *episodes)) {
+                snapshot_.episodes = std::move(episodes);
+                ESP_LOGI(TAG, "podcast latest=%d episodes=%u", latest,
+                         unsigned(snapshot_.episodes->size()));
+            }
+        }
+        snapshot_.podcast_ok = ok;
+        ++snapshot_.poll_count;
+        copy = snapshot_;
+    }
+    if (listener_)
+        listener_(copy);
+    return ok;
 }
 
 bool Inbox::Poll() {
@@ -812,13 +1148,10 @@ bool Inbox::Poll() {
     auto* list = root ? cJSON_GetObjectItem(root.get(), "messages") : nullptr;
     const bool ok = cJSON_IsArray(list);
 
-    // The MP3 is uploaded after the text publication, so audio_url can change
-    // without a new episode id. Refresh each inbox poll, outside the lock.
-    // podcast_id < 0: relay has no podcast support.
-    auto* podcast_latest = ok ? cJSON_GetObjectItem(root.get(), "podcast_latest_id") : nullptr;
-    const int podcast_id = cJSON_IsNumber(podcast_latest) ? podcast_latest->valueint : -1;
     auto* latest = ok ? cJSON_GetObjectItem(root.get(), "latest_id") : nullptr;
     const int latest_id = cJSON_IsNumber(latest) ? latest->valueint : 0;
+    const auto* podcast_latest = ok ? cJSON_GetObjectItem(root.get(), "podcast_latest_id") : nullptr;
+    const int podcast_latest_id = cJSON_IsNumber(podcast_latest) ? podcast_latest->valueint : 0;
     std::string mcp_url = ok ? JsonString(root.get(), "mcp_url") : "";
     const std::string topic = ok ? JsonString(root.get(), "discovery_topic") : "";
     std::vector<Message> messages;
@@ -842,16 +1175,6 @@ bool Inbox::Poll() {
     // All values used below are owning copies, including messages and URLs.
     root.reset();
 
-    auto fetched_episodes = tab5_podcast::MakeEpisodes();
-    bool podcast_fetched = false;
-    if (podcast_id >= 0) {
-        std::string podcast_endpoint = endpoint;
-        const auto path = podcast_endpoint.find("/inbox");
-        if (path != std::string::npos)
-            podcast_endpoint.replace(path, 6, "/podcast");
-        podcast_fetched = FetchPodcasts(podcast_endpoint, fetched_episodes.get());
-    }
-
     PollNabo(url);
 
     Snapshot copy;
@@ -865,46 +1188,6 @@ bool Inbox::Poll() {
             ESP_LOGW(TAG, "poll %s failed (http %d, %u bytes)",
                      url.empty() ? host.c_str() : "tunnel", status, unsigned(body.size()));
         } else {
-            if (podcast_fetched) {
-                snapshot_.podcast_latest_id = podcast_id;
-                if (!snapshot_.episodes ||
-                    !tab5_podcast::SameEpisodes(*snapshot_.episodes, *fetched_episodes)) {
-                    size_t timed_cues = 0;
-                    for (const auto& episode : *fetched_episodes)
-                        timed_cues += episode.cues.size();
-                    ESP_LOGI(TAG, "podcast latest=%d episodes=%u timed_cues=%u", podcast_id,
-                             unsigned(fetched_episodes->size()), unsigned(timed_cues));
-                    snapshot_.episodes = std::move(fetched_episodes);
-                    changed = true;
-                }
-            } else if (podcast_id < 0) {
-                // Relay without podcast support: derive episodes from daily-radio posts.
-                int newest = 0;
-                size_t count = 0;
-                for (const auto& m : messages)
-                    if (tab5_podcast::IsRadioPost(m.from, m.title)) {
-                        newest = count++ ? newest : m.id;
-                    }
-                const size_t have = snapshot_.episodes ? snapshot_.episodes->size() : 0;
-                if (newest != snapshot_.podcast_latest_id || count != have) {
-                    auto episodes = tab5_podcast::MakeEpisodes();
-                    for (const auto& m : messages) {
-                        if (!tab5_podcast::IsRadioPost(m.from, m.title))
-                            continue;
-                        tab5_podcast::Episode e;
-                        e.id = m.id;
-                        e.title = tab5_podcast::ToStr(m.title);
-                        e.script = tab5_podcast::ToStr(m.body);
-                        e.from = tab5_podcast::ToStr(m.from);
-                        e.time = tab5_podcast::ToStr(m.time);
-                        e.tracks = tab5_podcast::ParseTracks(m.body);
-                        episodes->push_back(std::move(e));
-                    }
-                    snapshot_.podcast_latest_id = newest;
-                    snapshot_.episodes = std::move(episodes);
-                    changed = true;
-                }
-            }
             changed = changed || !snapshot_.ok || latest_id != snapshot_.latest_id ||
                       messages.size() != snapshot_.messages.size() || mcp_url != snapshot_.mcp_url;
             if (latest_id < snapshot_.seen_id) {
@@ -913,6 +1196,12 @@ bool Inbox::Poll() {
                 SaveLater("seen", "0");
             }
             failures_ = 0;
+            if (snapshot_.host == host && snapshot_.url == url &&
+                podcast_latest_id > minimum_podcast_id_) {
+                minimum_podcast_id_ = podcast_latest_id;
+                if (snapshot_.podcast_latest_id < minimum_podcast_id_)
+                    podcast_refresh_requested_ = true;
+            }
             if (!topic.empty() && topic != topic_) {
                 topic_ = topic;
                 SaveLater("topic", topic_);
@@ -925,8 +1214,6 @@ bool Inbox::Poll() {
             if (changed)
                 ESP_LOGI(TAG, "inbox latest=%d unread=%d", latest_id, snapshot_.Unread());
         }
-        snapshot_.podcast_ok = ok && (podcast_fetched || podcast_id < 0);
-        ++snapshot_.poll_count;
         copy = snapshot_;
     }
     // Publish every completed poll so a manual refresh can report its result,

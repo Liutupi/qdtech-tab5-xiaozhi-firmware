@@ -4,6 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/event_groups.h>
 #include <esp_err.h>
+#include <esp_check.h>
 #include <esp_event.h>
 #include <esp_wifi.h>
 #include <esp_log.h>
@@ -73,25 +74,8 @@ void WifiConfigurationAp::SetSsidPrefix(const std::string &ssid_prefix)
     ssid_prefix_ = ssid_prefix;
 }
 
-void WifiConfigurationAp::Start()
-{
-    // Register event handlers
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &WifiConfigurationAp::WifiEventHandler,
-                                                        this,
-                                                        &instance_any_id_));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
-                                                        IP_EVENT_STA_GOT_IP,
-                                                        &WifiConfigurationAp::IpEventHandler,
-                                                        this,
-                                                        &instance_got_ip_));
-
-    StartAccessPoint();
-    StartWebServer();
-
-    // Start scan immediately
-    esp_wifi_scan_start(nullptr, false);
+esp_err_t WifiConfigurationAp::Start() {
+    ESP_RETURN_ON_FALSE(event_group_, ESP_ERR_NO_MEM, TAG, "No event group for provisioning");
     // Setup periodic WiFi scan timer.
     // skip_unhandled_events = false so the timer can wake the CPU from light
     // sleep on its own; otherwise the AP-mode scan list would stop refreshing
@@ -109,18 +93,40 @@ void WifiConfigurationAp::Start()
         .name = "wifi_scan_timer",
         .skip_unhandled_events = false
     };
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &scan_timer_));
+    ESP_RETURN_ON_ERROR(esp_timer_create(&timer_args, &scan_timer_), TAG,
+                        "Create hotspot scan timer");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID,
+                                                            &WifiConfigurationAp::WifiEventHandler,
+                                                            this, &instance_any_id_),
+                        TAG, "Register Wi-Fi events");
+    ESP_RETURN_ON_ERROR(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
+                                                            &WifiConfigurationAp::IpEventHandler,
+                                                            this, &instance_got_ip_),
+                        TAG, "Register IP events");
+    ESP_RETURN_ON_ERROR(StartAccessPoint(), TAG, "Configure hotspot");
+    ESP_RETURN_ON_ERROR(StartWebServer(), TAG, "Start configuration portal");
+    if (esp_wifi_scan_start(nullptr, false) != ESP_OK) {
+        esp_timer_start_once(scan_timer_, 10 * 1000000ULL);
+    }
+    return ESP_OK;
 }
 
 std::string WifiConfigurationAp::GetSsid()
 {
+    if (!active_ssid_.empty()) {
+        return active_ssid_;
+    }
     // Get MAC and use it to generate a unique SSID
-    uint8_t mac[6];
+    uint8_t mac[6] = {};
 #if CONFIG_IDF_TARGET_ESP32P4
-    esp_wifi_get_mac(WIFI_IF_AP, mac);
+    const esp_err_t err = esp_wifi_get_mac(WIFI_IF_AP, mac);
 #else
-    ESP_ERROR_CHECK(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP));
+    const esp_err_t err = esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP);
 #endif
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Cannot read hotspot MAC: %s", esp_err_to_name(err));
+        return {};
+    }
     char ssid[32];
     snprintf(ssid, sizeof(ssid), "%s-%02X%02X", ssid_prefix_.c_str(), mac[4], mac[5]);
     return std::string(ssid);
@@ -132,49 +138,64 @@ std::string WifiConfigurationAp::GetWebServerUrl()
     return "http://192.168.4.1";
 }
 
-void WifiConfigurationAp::StartAccessPoint()
-{
+esp_err_t WifiConfigurationAp::StartAccessPoint() {
     // Note: esp_netif_init() and esp_wifi_init() should be called once before calling this method
     // WiFi driver is initialized by WifiManager::Initialize() and kept alive
 
     // Create the default WiFi AP interface
-    ap_netif_ = esp_netif_create_default_wifi_ap();
+    const esp_netif_config_t ap = ESP_NETIF_DEFAULT_WIFI_AP();
+    ap_netif_ = esp_netif_new(&ap);
+    ESP_RETURN_ON_FALSE(ap_netif_, ESP_ERR_NO_MEM, TAG, "Create hotspot interface");
+    ESP_RETURN_ON_ERROR(esp_netif_attach_wifi_ap(ap_netif_), TAG, "Attach hotspot interface");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_default_wifi_ap_handlers(), TAG,
+                        "Install hotspot interface handlers");
 
     // Set the router IP address to 192.168.4.1
     esp_netif_ip_info_t ip_info;
     IP4_ADDR(&ip_info.ip, 192, 168, 4, 1);
     IP4_ADDR(&ip_info.gw, 192, 168, 4, 1);
     IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
-    esp_netif_dhcps_stop(ap_netif_);
-    esp_netif_set_ip_info(ap_netif_, &ip_info);
-    esp_netif_dhcps_start(ap_netif_);
-
-    // Start the DNS server
-    dns_server_ = std::make_unique<DnsServer>();
-    dns_server_->Start(ip_info.gw);
+    const esp_err_t stopped = esp_netif_dhcps_stop(ap_netif_);
+    if (stopped != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) {
+        ESP_RETURN_ON_ERROR(stopped, TAG, "Stop hotspot DHCP");
+    }
+    ESP_RETURN_ON_ERROR(esp_netif_set_ip_info(ap_netif_, &ip_info), TAG, "Set hotspot address");
+    const esp_err_t started = esp_netif_dhcps_start(ap_netif_);
+    if (started != ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) {
+        ESP_RETURN_ON_ERROR(started, TAG, "Start hotspot DHCP");
+    }
 
     // Get the SSID
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "Set hotspot mode");
     std::string ssid = GetSsid();
 
     // Set the WiFi configuration
     wifi_config_t wifi_config = {};
-    strcpy((char *)wifi_config.ap.ssid, ssid.c_str());
+    ESP_RETURN_ON_FALSE(!ssid.empty() && ssid.size() <= sizeof(wifi_config.ap.ssid),
+                        ESP_ERR_INVALID_ARG, TAG, "Invalid hotspot SSID");
+    memcpy(wifi_config.ap.ssid, ssid.data(), ssid.size());
     wifi_config.ap.ssid_len = ssid.length();
+    wifi_config.ap.channel = 1;
+    wifi_config.ap.beacon_interval = 100;
+    wifi_config.ap.dtim_period = 1;
     wifi_config.ap.max_connection = 4;
     wifi_config.ap.authmode = WIFI_AUTH_OPEN;
 
     // Start the WiFi Access Point
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi_config), TAG,
+                        "Apply hotspot settings");
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "Start hotspot radio");
 
 #ifdef CONFIG_SOC_WIFI_SUPPORT_5G
-    ESP_ERROR_CHECK(esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_band_mode(WIFI_BAND_MODE_AUTO));
 #else
-    ESP_ERROR_CHECK(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_band_mode(WIFI_BAND_MODE_2G_ONLY));
 #endif
 
+    dns_server_ = std::make_unique<DnsServer>();
+    dns_server_->Start(ip_info.gw);
+    active_ssid_ = ssid;
     ESP_LOGI(TAG, "Access Point started with SSID %s", ssid.c_str());
 
     // 加载高级配置
@@ -193,7 +214,7 @@ void WifiConfigurationAp::StartAccessPoint()
         err = nvs_get_i8(nvs, "max_tx_power", &max_tx_power_);
         if (err == ESP_OK) {
             ESP_LOGI(TAG, "WiFi max tx power from NVS: %d", max_tx_power_);
-            ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(max_tx_power_));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_max_tx_power(max_tx_power_));
         } else {
             esp_wifi_get_max_tx_power(&max_tx_power_);
         }
@@ -218,10 +239,10 @@ void WifiConfigurationAp::StartAccessPoint()
 
         nvs_close(nvs);
     }
+    return ESP_OK;
 }
 
-void WifiConfigurationAp::StartWebServer()
-{
+esp_err_t WifiConfigurationAp::StartWebServer() {
     // Start the web server
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 24;
@@ -229,7 +250,7 @@ void WifiConfigurationAp::StartWebServer()
     // 5G Network takes longer to connect
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
-    ESP_ERROR_CHECK(httpd_start(&server_, &config));
+    ESP_RETURN_ON_ERROR(httpd_start(&server_, &config), TAG, "Open configuration portal");
 
     // Register the index.html file
     httpd_uri_t index_html = {
@@ -242,7 +263,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &index_html));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &index_html), TAG, "Register %s",
+                        index_html.uri);
 
     // Register the /saved/list URI
     httpd_uri_t saved_list = {
@@ -265,7 +287,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_list));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_list), TAG, "Register %s",
+                        saved_list.uri);
 
     // Register the /saved/set_default URI
     httpd_uri_t saved_set_default = {
@@ -288,7 +311,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_set_default));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_set_default), TAG, "Register %s",
+                        saved_set_default.uri);
 
     // Register the /saved/delete URI
     httpd_uri_t saved_delete = {
@@ -311,7 +335,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &saved_delete));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &saved_delete), TAG, "Register %s",
+                        saved_delete.uri);
 
     // Register the /scan URI
     httpd_uri_t scan = {
@@ -350,7 +375,7 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &scan));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &scan), TAG, "Register %s", scan.uri);
 
     // Register the form submission
     httpd_uri_t form_submit = {
@@ -423,7 +448,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &form_submit));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &form_submit), TAG, "Register %s",
+                        form_submit.uri);
 
     // Register the done.html page
     httpd_uri_t done_html = {
@@ -436,7 +462,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = NULL
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &done_html));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &done_html), TAG, "Register %s",
+                        done_html.uri);
 
     // Register the exit endpoint - exits config mode without rebooting
     httpd_uri_t exit_config = {
@@ -470,7 +497,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &exit_config));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &exit_config), TAG, "Register %s",
+                        exit_config.uri);
 
     auto captive_portal_handler = [](httpd_req_t *req) -> esp_err_t {
         auto *this_ = static_cast<WifiConfigurationAp *>(req->user_ctx);
@@ -505,7 +533,8 @@ void WifiConfigurationAp::StartWebServer()
             .handler = captive_portal_handler,
             .user_ctx = this
         };
-        ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &redirect_uri));
+        ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &redirect_uri), TAG, "Register %s",
+                            redirect_uri.uri);
     }
 
     // Register the /advanced/config URI
@@ -549,7 +578,8 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &advanced_config));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &advanced_config), TAG, "Register %s",
+                        advanced_config.uri);
 
     // Register the /advanced/submit URI
     httpd_uri_t advanced_submit = {
@@ -668,9 +698,11 @@ void WifiConfigurationAp::StartWebServer()
         },
         .user_ctx = this
     };
-    ESP_ERROR_CHECK(httpd_register_uri_handler(server_, &advanced_submit));
+    ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &advanced_submit), TAG, "Register %s",
+                        advanced_submit.uri);
 
     ESP_LOGI(TAG, "Web server started");
+    return ESP_OK;
 }
 
 bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::string &password)
@@ -751,12 +783,12 @@ bool WifiConfigurationAp::ConnectToWifi(const std::string &ssid, const std::stri
         wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
         wifi_config.sta.failure_retry_cnt = 1;
 
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-        auto ret = esp_wifi_connect();
+        auto ret = esp_wifi_set_config(WIFI_IF_STA, &wifi_config);
+        if (ret == ESP_OK) {
+            ret = esp_wifi_connect();
+        }
         if (ret != ESP_OK) {
-            ESP_LOGE(TAG,
-                "esp_wifi_connect failed: %d (attempt %d/%d)",
-                ret, attempt, kMaxAttempts);
+            ESP_LOGE(TAG, "Station setup failed: %d (attempt %d/%d)", ret, attempt, kMaxAttempts);
             continue;
         }
         ESP_LOGI(TAG, "Connecting to WiFi %s (attempt %d/%d)",
@@ -935,6 +967,7 @@ void WifiConfigurationAp::SmartConfigEventHandler(void *arg, esp_event_base_t ev
 #endif // !CONFIG_IDF_TARGET_ESP32P4
 
 void WifiConfigurationAp::Stop() {
+    active_ssid_.clear();
 #if !CONFIG_IDF_TARGET_ESP32P4
     // 停止SmartConfig服务
     if (sc_event_instance_) {
@@ -943,6 +976,16 @@ void WifiConfigurationAp::Stop() {
     }
     esp_smartconfig_stop();
 #endif
+
+    // 注销事件处理器
+    if (instance_any_id_) {
+        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_);
+        instance_any_id_ = nullptr;
+    }
+    if (instance_got_ip_) {
+        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip_);
+        instance_got_ip_ = nullptr;
+    }
 
     // 停止定时器
     if (scan_timer_) {
@@ -963,21 +1006,9 @@ void WifiConfigurationAp::Stop() {
         dns_server_.reset();
     }
 
-    // 注销事件处理器
-    if (instance_any_id_) {
-        esp_event_handler_instance_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, instance_any_id_);
-        instance_any_id_ = nullptr;
-    }
-    if (instance_got_ip_) {
-        esp_event_handler_instance_unregister(IP_EVENT, IP_EVENT_STA_GOT_IP, instance_got_ip_);
-        instance_got_ip_ = nullptr;
-    }
-
     // 停止WiFi（但不 deinit，WiFi 驱动由 WifiManager 管理）
-    esp_wifi_stop();
-
-    // 销毁网络接口
     if (ap_netif_) {
+        esp_wifi_stop();
         esp_netif_destroy_default_wifi(ap_netif_);
         ap_netif_ = nullptr;
     }

@@ -42,6 +42,7 @@ class MuseDnsTests(unittest.TestCase):
 #include <vector>
 #include <cJSON.h>
 #include "tab5_audio_stream.h"
+#include "tab5_nas_prefetch.h"
 #include "tab5_playback_buffer.h"
 constexpr size_t kMaxJsonBytes=32768;
 constexpr int kTimeoutMs=4000,ESP_OK=0;
@@ -58,15 +59,16 @@ Reply Take(const std::string& url) {
  auto& q=replies[url];if(q.empty())return {};
  auto r=q.front();q.pop_front();return r;
 }
-int direct_live=0;
+int active_direct_clients=0;
 struct DirectHttp {
  Reply reply;size_t pos=0;
- DirectHttp() {++direct_live;} ~DirectHttp() {--direct_live;}
+ DirectHttp() {++active_direct_clients;} ~DirectHttp() {--active_direct_clients;}
  void SetTimeout(int) {} void SetHeader(const char*,const char*) {}
  bool Open(const char*,const std::string& url) {reply=Take(url);return reply.status!=0;}
  std::optional<int> GetStatusCode() {return reply.status;}
- size_t GetBodyLength() {return reply.body.size();}
+ size_t GetBodyLength() {return reply.length<0?0:size_t(reply.length);}
  std::optional<size_t> Read(char* b,size_t size) {
+  if (!reply.complete && pos==reply.body.size()) return {};
   size_t n=std::min(size,reply.body.size()-pos);std::memcpy(b,reply.body.data()+pos,n);pos+=n;return n;
  }
  void Close() {}
@@ -88,22 +90,33 @@ struct esp_http_client_config_t {
  void(*crt_bundle_attach)()=nullptr;
  int timeout_ms=0;bool disable_auto_redirect=false;bool skip_cert_common_name_check=false;
  int buffer_size=0,buffer_size_tx=0,max_redirection_count=0;
+ bool keep_alive_enable=false;
+ int keep_alive_idle=0,keep_alive_interval=0,keep_alive_count=0;
 };
-struct Client {Reply reply;size_t pos=0;std::string host;};
+struct Client {
+ Reply reply;size_t pos=0;std::string host;
+ bool keep_alive=false;
+ std::string connection,encoding;
+};
 using esp_http_client_handle_t=Client*;
+int sdk_timeout=0;
 esp_http_client_handle_t esp_http_client_init(const esp_http_client_config_t* c) {
- assert(direct_live==0); // release the failed client's locks before trying DNS/TLS again
+ sdk_timeout=c->timeout_ms;
+ assert(active_direct_clients==0); // release the failed client's locks before trying DNS/TLS again
  if(c->common_name)assert(std::string(c->common_name)=="radio.trycloudflare.com" && c->disable_auto_redirect);
- else assert(!c->disable_auto_redirect);
+ else if(c->disable_auto_redirect)assert(std::string(c->url).rfind("https://custom.example/",0)==0 ||
+                                         std::string(c->url)=="http://lan.example/tab5/music");
  assert(c->crt_bundle_attach && !c->skip_cert_common_name_check);
- return new Client{Take(c->url),0,{}};
+ return new Client{Take(c->url),0,{},c->keep_alive_enable,{},{}};
 }
 int esp_http_client_set_header(Client* c,const char* key,const char* value) {
  if(std::string(key)=="Host")c->host=value;
+ if(std::string(key)=="Connection")c->connection=value;
+ if(std::string(key)=="Accept-Encoding")c->encoding=value;
  return 0;
 }
 int esp_http_client_open(Client* c,int) {
- assert(c->host=="radio.trycloudflare.com");return c->reply.status ? 0 : -1;
+ assert(c->host=="radio.trycloudflare.com" || c->host.empty());return c->reply.status ? 0 : -1;
 }
 int64_t esp_http_client_fetch_headers(Client* c) {return c->reply.length<0?0:c->reply.length;}
 int esp_http_client_get_status_code(Client* c) {return c->reply.status;}
@@ -122,7 +135,9 @@ RelayConnection CachedRelayConnection(const std::string& url) {return ::CachedRe
 }
 void SetUi(const char*,const char*) {}
 bool IsNetEaseMusicUrl(const std::string& url) {return url.find("music.126.net/")!=std::string::npos;}
-Client* CreateRadioClient(const std::string& url,bool) {
+void esp_http_client_set_timeout_ms(Client*, int) {assert(false);}
+Client* CreateRadioClient(const std::string& url,bool playing_custom_url_,bool nas_tunnel_file=false) {
+ const bool direct_live=false,segmented=false;
  const bool resuming=false; const uint64_t range_start=0;
  const auto& playback_url=url;
 ''' + radio + r'''
@@ -155,6 +170,28 @@ int main() {
  assert(ParseRelayDns(host,"invalid",now_us).count==0);
  assert(ParseRelayDns(host,R"({"Status":3})",now_us).count==0);
  int status=123;
+ const std::string custom="https://custom.example/podcast/test";
+ const std::string probe="http://lan.example/tab5/music";
+ replies[probe]={{0,""},{200,"next poll"}};
+ assert(GetMusicCommandJson(probe,&status,1500).empty() && status==0 && requests.size()==1);
+ assert(sdk_timeout==1500);
+ requests.clear();
+ replies[custom]={{200,"{\"id\":\"fresh\"}"}};
+ assert(GetMusicCommandJson(custom,&status,4000)=="{\"id\":\"fresh\"}" && status==200 && requests.size()==1);
+ assert(sdk_timeout==4000);
+ requests.clear();
+ replies[custom]={{0,""},{200,"recovered"}};
+ assert(HttpGet(custom,&status,1000,8000,true)=="recovered" && status==200);
+ assert(requests==std::vector<std::string>({custom,custom}));requests.clear();
+ replies[custom]={{403,"denied"}};
+ assert(HttpGet(custom,&status,1000,8000,true).empty() && status==403 && requests.size()==1);
+ requests.clear();
+ replies[custom]={{200,"partial",false},{200,"abc",true,10}};
+ assert(HttpGet(custom,&status,1000,8000,true).empty() && requests.size()==2);
+ requests.clear();
+ replies[custom]={{200,"bad",false}};
+ assert(HttpGetDirect(custom,&status,1000,8000).empty());
+ requests.clear();
  // Default DNS fails; the first HTTPS DNS address times out, the second succeeds.
  replies[dns].push_back({200,answer});
  replies[ip2].push_back({200,"{\"episodes\":[{\"id\":9}]}"});
@@ -183,7 +220,7 @@ int main() {
  replies[dns].push_back({200,R"({"Status":0,"Question":[{"name":"wrong","type":1}],"Answer":[{"type":1,"data":"127.0.0.1"}]})"});
  requests.clear();assert(HttpGet(url,&status).empty() && status==0);
  assert(requests==std::vector<std::string>({url,dns}));
- assert(direct_live==0);
+ assert(active_direct_clients==0);
  // Audio uses the last verified address even while a DNS refresh is in progress.
  const std::string audio="https://"+host+"/audio/private-token/episode.mp3";
  {
@@ -194,8 +231,14 @@ int main() {
  }
  requests.clear();
  auto* client=CreateRadioClient(audio,true);
+ assert(sdk_timeout==25000);
  assert(client && client->host==host);
  assert(requests==std::vector<std::string>({"https://104.16.231.132/audio/private-token/episode.mp3"}));
+ esp_http_client_cleanup(client);
+ requests.clear();
+ client=CreateRadioClient(audio,true,true);
+ assert(client && client->host==host && client->keep_alive &&
+        client->connection=="keep-alive" && client->encoding=="identity");
  esp_http_client_cleanup(client);
  const std::string song="https://cdn.music.126.net/song.mp3";
  auto untouched=CachedRelayConnection(song);

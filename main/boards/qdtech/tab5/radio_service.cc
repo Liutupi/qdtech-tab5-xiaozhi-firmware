@@ -1,4 +1,5 @@
 #include "radio_service.h"
+#include "tab5_nas_prefetch.h"
 
 #include <algorithm>
 #include <array>
@@ -31,7 +32,10 @@
 #include "freertos/semphr.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
-#include "mp3dec.h"
+#include "esp_mp3_dec.h"
+#include "esp_aac_dec.h"
+#include "tab5_live_segments.h"
+#include "tab5_mp3_frames.h"
 #include "nabo_radio_catalog.h"
 #include "nvs.h"
 #include "radio_catalog.h"
@@ -56,7 +60,7 @@ static constexpr int kRadioReadTargetBytes = 32 * 1024;
 static constexpr int kMusicReadTargetBytes = 32 * 1024;
 static constexpr int kInitialReadTargetBytes = 12 * 1024;
 static constexpr int kReadChunkBytes = 4096;
-static constexpr int kPcmMaxSamples = MAX_NCHAN * MAX_NGRAN * MAX_NSAMP;
+static constexpr int kPcmMaxSamples = 2 * 1152;
 static constexpr int kPcmOutputMaxSamples = kPcmMaxSamples * 3;
 static constexpr TickType_t kCustomUrlSpeakingGraceTicks = pdMS_TO_TICKS(4000);
 static constexpr int kRadioEmptyReadLimit = 80;
@@ -68,16 +72,20 @@ static constexpr int kCustomUrlEmptyReadLimit = 400;
 static constexpr int64_t kReadStallTimeoutUs = 25LL * 1000000;
 static std::atomic<esp_http_client_handle_t> g_active_stream_client{nullptr};
 static std::atomic<int64_t> g_last_stream_progress_us{0};
+static int64_t g_stream_read_limit_us = kReadStallTimeoutUs;  // guarded by g_stream_client_mutex
 // The timer callback runs on the ESP timer task. It may inspect/shutdown the
 // socket, while only the radio task closes and frees the HTTP client.
 static std::mutex g_stream_client_mutex;
 static esp_timer_handle_t g_stream_stall_timer = nullptr;
 static constexpr int kCustomUrlMaxReconnectAttempts = 3;
 
-static void UpdateStreamProgress(esp_http_client_handle_t client, int64_t when_us) {
+static void UpdateStreamProgress(esp_http_client_handle_t client, int64_t when_us,
+                                 int64_t limit_us = kReadStallTimeoutUs) {
     std::lock_guard<std::mutex> lock(g_stream_client_mutex);
-    if (g_active_stream_client.load(std::memory_order_relaxed) == client)
+    if (g_active_stream_client.load(std::memory_order_relaxed) == client) {
+        g_stream_read_limit_us = limit_us;
         g_last_stream_progress_us.store(when_us, std::memory_order_relaxed);
+    }
 }
 
 static void DetachStreamClient(esp_http_client_handle_t client) {
@@ -93,7 +101,9 @@ static void DetachStreamClient(esp_http_client_handle_t client) {
 // a busy CDN) paused decoding and starved the speaker even when the compressed buffer
 // was full. A separate task now pulls the stream into a large PSRAM ring while the radio
 // task only decodes; network hiccups shorter than the ring are inaudible.
-static constexpr size_t kMusicRingBytes[] = {384 * 1024, 192 * 1024, 96 * 1024};
+// Keep PSRAM available for the stream's dynamic TLS records and concurrent
+// requests. 192 KiB still holds about 16 seconds of 96 kbps audio.
+static constexpr size_t kMusicRingBytes[] = {192 * 1024, 96 * 1024};
 static constexpr size_t kRadioRingBytes[] = {128 * 1024, 64 * 1024};
 
 namespace {
@@ -108,41 +118,313 @@ struct StreamReader {
     std::atomic<bool> stop{false};
     std::atomic<int> state{0};  // 0 running, 1 complete, 2 failed
     std::atomic<size_t> total{0};
+    std::atomic<int64_t> last_payload_us{0};
     bool custom_url = false;
+    std::string live_id;
+    bool nas_file = false;
+    std::atomic<bool> reopening{false};
+
     int content_length = 0;
     int empty_limit = 80;
     std::string station_name;
     int url_index = 0;
 };
 
+// Only the reader touches the HTTP parser here. Resume at the first byte
+// not yet accepted by the ring: queued bytes and the live MP3 decoder survive.
+bool ReopenNasFile(StreamReader* r, uint64_t next) {
+    if (r->stop.load())
+        return false;
+    auto* client = r->client;
+    {
+        std::lock_guard<std::mutex> lock(g_stream_client_mutex);
+        r->reopening.store(true);
+        if (g_active_stream_client.load(std::memory_order_relaxed) == client)
+            g_last_stream_progress_us.store(0, std::memory_order_relaxed);
+    }
+    esp_http_client_close(client);
+    esp_http_client_clear_response_buffer(client);
+    r->response->range = {};
+    esp_http_client_set_timeout_ms(client, tab5_nas_prefetch::kConnectTimeoutMs);
+    const std::string header = "bytes=" + std::to_string(next) + "-";
+    const bool opened = !r->stop.load() &&
+                        esp_http_client_set_header(client, "Range", header.c_str()) == ESP_OK &&
+                        esp_http_client_open(client, 0) == ESP_OK;
+    const auto length = opened && !r->stop.load() ? esp_http_client_fetch_headers(client) : -1;
+    const int status = opened ? esp_http_client_get_status_code(client) : 0;
+    const bool valid =
+        !r->stop.load() && tab5_nas_prefetch::ValidResume(status, length, r->response->range, next,
+                                                          static_cast<uint64_t>(r->content_length));
+    if (!valid)
+        esp_http_client_close(client);
+    esp_http_client_set_timeout_ms(client, tab5_nas_prefetch::kReadTimeoutMs);
+    r->reopening.store(false);
+    UpdateStreamProgress(client, valid ? esp_timer_get_time() : 0);
+    ESP_LOGI(TAG, "NAS in-place Range offset=%llu status=%d %s",
+             static_cast<unsigned long long>(next), status, valid ? "ok" : "failed");
+    return valid;
+}
+
+// One worker owns both connections. No HTTP, allocations, or TS parsing
+// occurs on the output path. A stopped worker can be reaped after TLS exits.
+struct SegmentHttp {
+    uint8_t* data;
+    size_t used = 0;
+    bool overflow = false;
+    esp_http_client_handle_t handle = nullptr;
+    ~SegmentHttp() {
+        if (handle)
+            esp_http_client_cleanup(handle);
+    }
+
+    size_t Fetch(std::string_view path) {
+        const std::string url = "https:" + std::string(path);
+        if (!handle) {
+            esp_http_client_config_t cfg{};
+            cfg.url = url.c_str();
+            cfg.timeout_ms = 4800;
+            cfg.buffer_size = 4096;
+            cfg.crt_bundle_attach = esp_crt_bundle_attach;
+            cfg.disable_auto_redirect = true;
+            cfg.user_data = this;
+            cfg.event_handler = [](esp_http_client_event_t* event) -> esp_err_t {
+                if (event->event_id == HTTP_EVENT_ON_DATA && event->data_len > 0) {
+                    auto* body = static_cast<SegmentHttp*>(event->user_data);
+                    const size_t len = event->data_len;
+                    if (len > tab5_live::kSegmentBytes - body->used) {
+                        body->overflow = true;
+                        return ESP_FAIL;
+                    }
+                    std::memcpy(body->data + body->used, event->data, len);
+                    body->used += len;
+                }
+                return ESP_OK;
+            };
+            handle = esp_http_client_init(&cfg);
+            if (!handle)
+                return 0;
+            esp_http_client_set_header(handle, "Accept-Encoding", "identity");
+        } else if (esp_http_client_set_url(handle, url.c_str()) != ESP_OK) {
+            return 0;
+        }
+        used = 0;
+        overflow = false;
+        const esp_err_t result = esp_http_client_perform(handle);
+        const int status = esp_http_client_get_status_code(handle);
+        if (result != ESP_OK || overflow || status != 200 ||
+            !esp_http_client_is_complete_data_received(handle)) {
+            ESP_LOGW(TAG, "live segment HTTP err=%d status=%d bytes=%u", int(result), status,
+                     unsigned(used));
+            esp_http_client_close(handle);
+            return 0;
+        }
+        const size_t audio = tab5_live::Unpack(data, used);
+        if (!audio)
+            ESP_LOGW(TAG, "live segment invalid bytes=%u", unsigned(used));
+        return audio;
+    }
+};
+
+bool ReadPlaylist(StreamReader* r, uint8_t* text, bool first, tab5_live::Playlist& list) {
+    auto* c = r->client;
+    int64_t size = r->content_length;
+    if (!first) {
+        esp_http_client_clear_response_buffer(c);
+        if (esp_http_client_open(c, 0) != ESP_OK)
+            return false;
+        size = esp_http_client_fetch_headers(c);
+    }
+    if (size < 0 || size > int64_t(tab5_live::kManifestBytes) ||
+        esp_http_client_get_status_code(c) != 200)
+        return false;
+    int used = 0;
+    // fetch_headers may also receive the whole small manifest. The HTTP
+    // parser reports completion before read() drains its cached body.
+    while (!r->stop && used < int(tab5_live::kManifestBytes) &&
+           (!used || !esp_http_client_is_complete_data_received(c))) {
+        const int n = esp_http_client_read(c, reinterpret_cast<char*>(text) + used,
+                                           tab5_live::kManifestBytes - used);
+        if (n <= 0)
+            break;
+        used += n;
+    }
+    const bool ok = esp_http_client_is_complete_data_received(c) && (!size || size == used);
+    esp_http_client_close(c);
+    return ok && list.Parse({reinterpret_cast<const char*>(text), size_t(used)}, r->live_id);
+}
+
+void ReadLiveSegments(StreamReader* r) {
+    using namespace tab5_live;
+    std::unique_ptr<uint8_t, decltype(&heap_caps_free)> memory(
+        static_cast<uint8_t*>(
+            heap_caps_malloc(kManifestBytes + kSegmentBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+        heap_caps_free);
+    if (!memory)
+        return;
+    SegmentHttp segment{memory.get() + kManifestBytes};
+    Playlist list;
+    uint64_t seq = 0;
+    unsigned empty = 0;
+    int64_t refresh_at = 0;
+    bool first = true;
+    while (!r->stop) {
+        if (first || seq >= list.first + list.count) {
+            while (!r->stop && esp_timer_get_time() < refresh_at)
+                vTaskDelay(pdMS_TO_TICKS(80));
+            if (r->stop)
+                break;
+            if (!ReadPlaylist(r, memory.get(), first, list)) {
+                ESP_LOGW(TAG, "live playlist unavailable");
+                esp_http_client_close(r->client);
+                if (first || ++empty >= 3)
+                    return;
+                list.count = 0;
+                list.first = 0;
+                refresh_at = esp_timer_get_time() + 1000000;
+                continue;
+            }
+            if (first || seq < list.first)
+                seq = list.Start();
+            first = false;
+            if (seq >= list.first + list.count) {
+                if (++empty >= 8)
+                    return;
+                refresh_at = esp_timer_get_time() + 1500000;
+                continue;
+            }
+            empty = 0;
+        }
+        const auto path = list.urls[seq - list.first];
+        size_t n = 0;
+        for (unsigned attempt = 0; !r->stop && !n && attempt < 3; ++attempt) {
+            if (attempt)
+                vTaskDelay(pdMS_TO_TICKS(180));
+            if (!r->stop)
+                n = segment.Fetch(path);
+        }
+        if (!n) {
+            if (!r->stop)
+                ESP_LOGW(TAG, "live segment unavailable seq=%llu", (unsigned long long)seq);
+            return;
+        }
+        size_t sent = 0;
+        while (!r->stop && sent < n) {
+            const size_t count = xStreamBufferSend(
+                r->ring, segment.data + sent, std::min(n - sent, size_t{4096}), pdMS_TO_TICKS(100));
+            if (count) {
+                sent += count;
+                r->total.fetch_add(count);
+                r->last_payload_us.store(esp_timer_get_time(), std::memory_order_relaxed);
+            }
+        }
+        ++seq;
+        // Keep two or three complete segments ahead when space permits.
+        // Refresh sooner if a slow transfer already drained most of the queue.
+        refresh_at = esp_timer_get_time() +
+                     (xStreamBufferBytesAvailable(r->ring) > 60000 ? 3800000 : 900000);
+    }
+}
+
 void StreamReaderTask(void* arg) {
     auto* r = static_cast<StreamReader*>(arg);
-    auto* chunk = static_cast<uint8_t*>(
-        heap_caps_malloc(kReadChunkBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (!r->live_id.empty()) {
+        ReadLiveSegments(r);
+        r->state.store(2);
+        xSemaphoreGive(r->done);
+        for (;;)
+            vTaskSuspend(nullptr);
+    }
+    const size_t chunk_size = r->nas_file ? tab5_nas_prefetch::kReadBytes : kReadChunkBytes;
+    auto* chunk =
+        static_cast<uint8_t*>(heap_caps_malloc(chunk_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    int64_t last_payload = esp_timer_get_time();
+    unsigned repairs = 0;
+    tab5_nas_prefetch::DownloadPace pace;
+    if (r->nas_file)
+        esp_http_client_set_timeout_ms(r->client, tab5_nas_prefetch::kReadTimeoutMs);
     int empty_reads = 0;
     if (!chunk)
         r->state.store(2);
     while (chunk && !r->stop.load()) {
-        if (xStreamBufferSpacesAvailable(r->ring) < static_cast<size_t>(kReadChunkBytes)) {
-            // Ring full: the stream is healthy, keep the stall watchdog quiet.
-            UpdateStreamProgress(r->client, esp_timer_get_time());
-            vTaskDelay(pdMS_TO_TICKS(30));
-            continue;
-        }
-        // A finished download must not call read again: some CDNs keep the socket open
-        // after the last byte, and the read would block until the stall watchdog fires.
-        if (esp_http_client_is_complete_data_received(r->client) ||
-            (r->content_length > 0 && r->total.load() >= static_cast<size_t>(r->content_length))) {
+        const auto next = r->total.load();
+        const bool complete = esp_http_client_is_complete_data_received(r->client);
+        if ((r->content_length > 0 && next >= static_cast<size_t>(r->content_length)) ||
+            (!r->nas_file && complete)) {
             r->state.store(1);
             break;
         }
+        const size_t space = xStreamBufferSpacesAvailable(r->ring);
+        const size_t queued = xStreamBufferBytesAvailable(r->ring);
+        const size_t want =
+            r->nas_file ? tab5_nas_prefetch::NextRead(size_t(r->content_length) - next, queued)
+                        : chunk_size;
+        if (!complete && space < want) {
+            // A full ring is intentional backpressure, not a dead connection.
+            last_payload = esp_timer_get_time();
+            UpdateStreamProgress(r->client, last_payload);
+            vTaskDelay(pdMS_TO_TICKS(30));
+            continue;
+        }
+        if (r->nas_file && !complete)
+            UpdateStreamProgress(r->client, last_payload,
+                                 tab5_nas_prefetch::BodyReadLimitUs(queued));
         const int read =
-            esp_http_client_read(r->client, reinterpret_cast<char*>(chunk), kReadChunkBytes);
-        UpdateStreamProgress(r->client, esp_timer_get_time());
+            complete ? 0 : esp_http_client_read(r->client, reinterpret_cast<char*>(chunk), want);
+        const int64_t now = esp_timer_get_time();
+        if (read > 0)
+            UpdateStreamProgress(r->client, now);
         if (read > 0) {
             empty_reads = 0;
-            xStreamBufferSend(r->ring, chunk, read, portMAX_DELAY);
-            r->total.fetch_add(read);
+            const size_t sent = xStreamBufferSend(r->ring, chunk, read, portMAX_DELAY);
+            r->total.fetch_add(sent);
+            if (sent != static_cast<size_t>(read)) {
+                r->state.store(2);
+                break;
+            }
+            last_payload = now;
+            r->last_payload_us.store(now, std::memory_order_relaxed);
+            const size_t received = next + sent;
+            if (!r->nas_file || repairs + 2 >= tab5_nas_prefetch::kMaxRepairs ||
+                size_t(r->content_length) - received <= tab5_nas_prefetch::kRepairWater ||
+                !pace.ShouldRenew(now, received, xStreamBufferBytesAvailable(r->ring)))
+                continue;
+            ESP_LOGW(TAG, "NAS transfer below playback rate; renewing before buffer runs out");
+        }
+        if (r->nas_file) {
+            if (r->stop.load())
+                break;
+            // A zero before declared EOF or a hard socket error is terminal for
+            // this socket. Timeout alone is not: keep reading it if the buffer
+            // can afford more time for the next bytes.
+            if (read <= 0 &&
+                !tab5_nas_prefetch::ShouldRepair(read != -ESP_ERR_HTTP_EAGAIN, now - last_payload,
+                                                 xStreamBufferBytesAvailable(r->ring)))
+                continue;
+            const size_t resume_at = r->total.load();
+            bool recovered = false;
+            for (unsigned attempt = 0;
+                 attempt < 2 && repairs < tab5_nas_prefetch::kMaxRepairs && !r->stop.load();
+                 ++attempt) {
+                ++repairs;
+                if (ReopenNasFile(r, resume_at)) {
+                    recovered = true;
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+            if (recovered) {
+                last_payload = esp_timer_get_time();
+                pace.Restart(last_payload);
+                continue;
+            }
+            r->state.store(2);
+            break;
+        }
+        // A timeout between TLS records is not EOF. Preserve the same
+        // connection, but never refresh the progress watchdog on empty reads.
+        if (read == -ESP_ERR_HTTP_EAGAIN && !r->stop.load() &&
+            now - last_payload < (r->custom_url ? 20000000LL : 16000000LL)) {
+            vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
         if (read == 0) {
@@ -151,7 +433,8 @@ void StreamReaderTask(void* arg) {
                 break;
             }
             // Only give up when the decoder has nothing left to play.
-            if (++empty_reads >= r->empty_limit && xStreamBufferIsEmpty(r->ring)) {
+            if ((++empty_reads >= r->empty_limit && xStreamBufferIsEmpty(r->ring)) ||
+                now - last_payload >= 20000000LL) {
                 ESP_LOGW(TAG, "stream stalled station=%s url_index=%d empty_reads=%d",
                          r->station_name.c_str(), r->url_index, empty_reads);
                 r->state.store(2);
@@ -699,8 +982,9 @@ void RadioService::Start(DesktopUI* desktop_ui, StateCallback callback) {
     LoadFavorites();
     LoadStationIndex();
     PublishCurrentStation();
-    
-    constexpr uint32_t kTaskStackBytes = 6144;
+
+    // The SDK MP3 decoder uses this task's stack. Keep it in PSRAM.
+    constexpr uint32_t kTaskStackBytes = 20 * 1024;
     ESP_LOGI(TAG, "radio task create free_internal=%u largest_internal=%u",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
@@ -1782,7 +2066,32 @@ void RadioService::PlayCurrentStation(uint32_t stream_generation) {
         url_order[1] = 0;
         url_order[2] = last_success_url_[station_index_] == 1 ? 2 : 1;
     }
-    
+
+#if CONFIG_QDTECH_TAB5_NATIVE_UI
+    // A single upstream can stall both its direct socket and its relay.
+    // Try the station's other approved HTTPS origins before relaying that socket.
+    if (!playing_custom_url_ && !tab5_muse::Inbox::GetInstance().LanRelayUsable()) {
+        // Segment delivery can prefetch beyond a stalled real-time TCP stream.
+        // It uses only the numeric station in the existing public MP3 catalog.
+        const auto playlist = tab5_live::PlaylistFor(station_urls[0]);
+        if (!playlist.empty() && play_requested_ && !stop_requested_ && !user_paused_ &&
+            stream_generation == stream_generation_.load(std::memory_order_relaxed) &&
+            !ShouldYieldAudio() && PlayUrl(playlist, 0, stream_generation, true))
+            return;
+        for (int i : url_order) {
+            if (!play_requested_ || stop_requested_ || user_paused_ || ShouldYieldAudio() ||
+                stream_generation != stream_generation_.load(std::memory_order_relaxed))
+                return;
+            std::string direct = station_urls[i];
+            if (direct.rfind("http://lhttp.qingting.fm/live/", 0) == 0)
+                direct.replace(0, 4, "https");
+            if (!tab5_playback::PreferDirectLive(direct, false))
+                continue;
+            if (PlayUrl(direct, i, stream_generation, true))
+                return;
+        }
+    }
+#endif
     for (int order = 0; order < 3 && play_requested_ && !stop_requested_ &&
          stream_generation == stream_generation_.load(std::memory_order_relaxed); ++order) {
         if (audio_focus_blocked_.load(std::memory_order_relaxed)) {
@@ -1797,6 +2106,8 @@ void RadioService::PlayCurrentStation(uint32_t stream_generation) {
         }
         tried_any = true;
         attempted_sources++;
+        if (user_paused_ || ShouldYieldAudio())
+            return;
         if (PlayUrl(url, i, stream_generation) || user_paused_ || relay_preparing_) {
             return;
         }
@@ -1833,7 +2144,8 @@ void RadioService::PlayCurrentStation(uint32_t stream_generation) {
         ReleaseExternalAudioIfNotReplacing();
 }
 
-bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t stream_generation) {
+bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t stream_generation,
+                           bool direct_live) {
     ReapFallbackReaders();
     if (g_deferred_reader_count.load() >= g_deferred_readers.size()) {
         ESP_LOGE(TAG, "too many blocked stream readers; waiting for cleanup");
@@ -1856,25 +2168,42 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     const uint64_t range_start = resuming ? resume_.Start() : 0;
     const uint64_t skip_until = resuming ? resume_.byte : 0;
     const uint32_t base_ms = resuming ? resume_.milliseconds : 0;
+    const auto live_id = direct_live ? tab5_live::Station(url, tab5_live::kManifest, "/64k.m3u8")
+                                     : std::string_view{};
+    const bool segmented = !live_id.empty();
     std::string playback_url = url;
+    bool nas_tunnel_file = false;
     bool via_lan_relay = false;
     bool using_lan = false;
     int audio_rcvbuf = -1;
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
-    auto& muse = tab5_muse::Inbox::GetInstance();
-    const auto inbox = muse.Current();
-    const bool have_tunnel = !inbox.url.empty();
-    const bool have_host = !inbox.host.empty();
-    const bool lan_known = muse.LanRelayUsable();
-    using_lan = tab5_playback::UseLanRelay(have_tunnel, have_host, lan_known);
-    via_lan_relay = tab5_playback::LanFailureFallsBackToTunnel(have_tunnel, have_host, lan_known);
-    playback_url = tab5_audio_stream::RelayUrl(using_lan ? std::string() : inbox.url, inbox.host,
-                                               url, !playing_custom_url_);
-    if (using_lan)
-        ESP_LOGI(TAG, "audio route=%s", tab5_playback::RequestMode(!playing_custom_url_, true));
-    if (playback_url.empty()) {
-        SetUi("Error", "96k audio service is not configured");
-        return false;
+    if (!direct_live) {
+        auto& muse = tab5_muse::Inbox::GetInstance();
+        const auto inbox = muse.Current();
+        const bool have_tunnel = !inbox.url.empty();
+        const bool have_host = !inbox.host.empty();
+        const bool lan_known = muse.LanRelayUsable();
+        const auto local = playing_custom_url_
+                               ? tab5_audio_stream::ResolvedLocalRoute(inbox.url, inbox.host, url)
+                               : tab5_audio_stream::LocalFileRoute::None;
+        nas_tunnel_file = local == tab5_audio_stream::LocalFileRoute::Tunnel;
+        if (local != tab5_audio_stream::LocalFileRoute::None) {
+            using_lan = local == tab5_audio_stream::LocalFileRoute::Lan;
+            ESP_LOGI(TAG, "NAS local file: direct MP3 from %s",
+                     using_lan ? "LAN relay" : "relay tunnel");
+        } else {
+            using_lan = tab5_playback::UseLanRelay(have_tunnel, have_host, lan_known);
+            via_lan_relay =
+                tab5_playback::LanFailureFallsBackToTunnel(have_tunnel, have_host, lan_known);
+            playback_url = tab5_audio_stream::RelayUrl(using_lan ? std::string() : inbox.url,
+                                                       inbox.host, url, !playing_custom_url_);
+        }
+        if (using_lan)
+            ESP_LOGI(TAG, "audio route=%s", tab5_playback::RequestMode(!playing_custom_url_, true));
+        if (playback_url.empty()) {
+            SetUi("Error", "96k audio service is not configured");
+            return false;
+        }
     }
     const auto relay_connection = tab5_muse::CachedRelayConnection(playback_url);
 #else
@@ -1886,19 +2215,21 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         config.common_name = relay_connection.server_name.c_str();
         ESP_LOGI(TAG, "using verified Muse relay address for audio");
     }
-    // TLS handshake to qtfm/qingting can take several seconds on slower WAN
-    // links (e.g. phone hotspots). Keep connect/read timeout generous; mid-stream
-    // hangs are still cut by the 5s stall watchdog after data starts flowing.
-    config.timeout_ms = 25000;  // NAS file preparation responds within 20 seconds.
-    // esp_http_client keeps this buffer in scarce internal SRAM.  Compressed
-    // stream headroom lives in the 48 KB PSRAM buffer below, so a larger HTTP
-    // scratch buffer only increases the risk of TLS/MQTT allocation failures.
+    // Direct radio falls back quickly. The NAS may take 20 seconds to prepare a file.
+    config.timeout_ms = playing_custom_url_ ? 25000 : 10000;
+    // Keep the HTTP scratch buffer small. Compressed audio is buffered in PSRAM.
     config.buffer_size = 4096;
     config.buffer_size_tx =
         static_cast<int>(std::clamp(playback_url.size() + 1024, size_t(4096), size_t(8192)));
-    config.disable_auto_redirect = !relay_connection.server_name.empty();
+    config.disable_auto_redirect = direct_live || !relay_connection.server_name.empty();
     config.max_redirection_count = 5;
     config.crt_bundle_attach = esp_crt_bundle_attach;
+    if (nas_tunnel_file) {
+        config.keep_alive_enable = true;
+        config.keep_alive_idle = 12;
+        config.keep_alive_interval = 4;
+        config.keep_alive_count = 3;
+    }
 
     auto response = std::make_unique<StreamResponse>();
     config.user_data = response.get();
@@ -1939,13 +2270,24 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         esp_http_client_set_header(client, "Connection", "close");
     }
 
+    if (nas_tunnel_file) {
+        esp_http_client_set_header(client, "Connection", "keep-alive");
+        esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    }
+
+    if (segmented) {
+        esp_http_client_set_header(client, "Accept", "application/vnd.apple.mpegurl,*/*");
+        esp_http_client_set_header(client, "Accept-Encoding", "identity");
+        esp_http_client_set_timeout_ms(client, 4800);
+    }
+    tab5_nas_prefetch::PlaybackReserve playback_reserve(nas_tunnel_file);
     esp_err_t err = esp_http_client_open(client, 0);
     ESP_LOGI(TAG, "timing: http open %s in %d ms", err == ESP_OK ? "ok" : "FAILED",
              static_cast<int>((esp_timer_get_time() - t_start_us) / 1000));
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "open failed station=%s url_index=%d err=%s mode=%s", station_name.c_str(),
                  url_index, esp_err_to_name(err),
-                 tab5_playback::RequestMode(!playing_custom_url_, using_lan));
+                 tab5_playback::RequestMode(!playing_custom_url_, using_lan, direct_live));
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
         if (via_lan_relay)
             tab5_muse::Inbox::GetInstance().ReportLanFailure();
@@ -1973,7 +2315,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
                 const int64_t last = g_last_stream_progress_us.load(std::memory_order_relaxed);
                 if (!client || !last) return;
                 const int64_t age = esp_timer_get_time() - last;
-                if (age > kReadStallTimeoutUs) {
+                if (age > g_stream_read_limit_us) {
                     ESP_LOGE(TAG, "stream read stalled for %lld ms; shutting down socket",
                              static_cast<long long>(age / 1000));
                     g_last_stream_progress_us.store(0, std::memory_order_relaxed);
@@ -1998,6 +2340,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     {
         std::lock_guard<std::mutex> lock(g_stream_client_mutex);
         g_active_stream_client.store(client, std::memory_order_relaxed);
+        g_stream_read_limit_us = kReadStallTimeoutUs;  // header fetch precedes playback
         g_last_stream_progress_us.store(esp_timer_get_time(), std::memory_order_relaxed);
     }
 
@@ -2009,7 +2352,21 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         esp_http_client_cleanup(client);
     };
 
-    int content_length = esp_http_client_fetch_headers(client);
+    // A live encoder may not send headers until its first audio block. Keep
+    // the parser and connection, but let a station change cancel the wait.
+    const int64_t header_start = esp_timer_get_time();
+    if (!playing_custom_url_)
+        esp_http_client_set_timeout_ms(client, 1200);
+    int64_t header_length = esp_http_client_fetch_headers(client);
+    while (header_length == -ESP_ERR_HTTP_EAGAIN && !playing_custom_url_ && play_requested_ &&
+           !stop_requested_ &&
+           stream_generation == stream_generation_.load(std::memory_order_relaxed) &&
+           esp_timer_get_time() - header_start < (direct_live ? 12000000LL : 16000000LL)) {
+        header_length = esp_http_client_fetch_headers(client);
+    }
+    if (!playing_custom_url_)
+        esp_http_client_set_timeout_ms(client, 4000);
+    const int content_length = header_length > INT32_MAX ? -1 : static_cast<int>(header_length);
     int status = esp_http_client_get_status_code(client);
     if (stream_generation != stream_generation_.load(std::memory_order_relaxed)) {
         ESP_LOGI(TAG, "discard stale stream response station=%s url_index=%d", station_name.c_str(), url_index);
@@ -2017,7 +2374,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         return false;
     }
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
-    if (status == 503) {
+    if (status == 503 && playing_custom_url_) {
         const int64_t now = esp_timer_get_time();
         if (!preparation_started_us_)
             preparation_started_us_ = now;
@@ -2029,10 +2386,10 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     }
 #endif
     preparation_started_us_ = 0;
-    if (status < 200 || status >= 400) {
+    if (content_length < 0 || status < 200 || status >= 300) {
         ESP_LOGW(TAG, "bad stream status station=%s url_index=%d status=%d len=%d mode=%s",
                  station_name.c_str(), url_index, status, content_length,
-                 tab5_playback::RequestMode(!playing_custom_url_, using_lan));
+                 tab5_playback::RequestMode(!playing_custom_url_, using_lan, direct_live));
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
         if (via_lan_relay) {
             // The LAN hop failed. Do not mark the song itself bad; the retry uses the tunnel.
@@ -2082,7 +2439,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
 
     ESP_LOGI(TAG, "stream open station=%s url_index=%d status=%d len=%d mode=%s patch=%s rcvbuf=%d",
              station_name.c_str(), url_index, status, content_length,
-             tab5_playback::RequestMode(!playing_custom_url_, using_lan),
+             tab5_playback::RequestMode(!playing_custom_url_, using_lan, direct_live),
              tab5_playback::kPlaybackPatchId, audio_rcvbuf);
     if (playing_custom_url_) {
         ESP_LOGI(TAG, "music url open ok len=%d mode=%s", content_length,
@@ -2092,10 +2449,17 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
              static_cast<int>((esp_timer_get_time() - t_start_us) / 1000));
     SetUi("Buffering", "Filling buffer");
 
-    HMP3Decoder decoder = MP3InitDecoder();
+    void* decoder = nullptr;
+    auto aac_config = esp_aac_dec_cfg_t ESP_AAC_DEC_CONFIG_DEFAULT();
+    aac_config.aac_plus_enable = true;
+    const auto opened = segmented ? esp_aac_dec_open(&aac_config, sizeof(aac_config), &decoder)
+                                  : esp_mp3_dec_open(nullptr, 0, &decoder);
+    const auto close_decoder = segmented ? esp_aac_dec_close : esp_mp3_dec_close;
+    const int pcm_capacity = segmented ? 4096 : kPcmMaxSamples;
+    tab5_mp3::Framer framer;
     auto* read_buffer = static_cast<uint8_t*>(heap_caps_malloc(kReadBufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    auto* pcm_buffer = static_cast<int16_t*>(
-        heap_caps_malloc(kPcmMaxSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    auto* pcm_buffer = static_cast<int16_t*>(heap_caps_malloc(
+        size_t(pcm_capacity) * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     auto* output_buffer = static_cast<int16_t*>(heap_caps_malloc(kPcmOutputMaxSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     // Pointers must be unique heap blocks: a smashed/double free here asserts
     // ("free() target pointer is outside heap areas") and reboots the device.
@@ -2105,11 +2469,11 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             p = nullptr;
         }
     };
-    if (!decoder || !read_buffer || !pcm_buffer || !output_buffer) {
+    if (opened != ESP_AUDIO_ERR_OK || !decoder || !read_buffer || !pcm_buffer || !output_buffer) {
         ESP_LOGE(TAG, "decoder alloc failed");
         SetUi("Error", "No decoder memory");
         if (decoder) {
-            MP3FreeDecoder(decoder);
+            close_decoder(decoder);
             decoder = nullptr;
         }
         safe_free(read_buffer);
@@ -2124,8 +2488,18 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     if (reader) {
         reader->client = client;
         reader->response = std::move(response);
+        if (segmented) {
+            // The segment worker owns all HTTP state and its own per-request
+            // deadlines. Never race its close/reopen with a socket shutdown.
+            DetachStreamClient(client);
+            reader->reopening.store(true);
+            reader->live_id = live_id;
+            ESP_LOGI(TAG, "live segments enabled");
+        }
         reader->custom_url = playing_custom_url_;
         reader->content_length = resuming ? int(reader->response->range.total) : content_length;
+        reader->nas_file =
+            nas_tunnel_file && reader->content_length > 0 && (resuming || status == 200);
         reader->total = range_start;
         reader->empty_limit = playing_custom_url_ ? kCustomUrlEmptyReadLimit : kRadioEmptyReadLimit;
         reader->station_name = station_name;
@@ -2133,6 +2507,16 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         reader->done = xSemaphoreCreateBinary();
         const size_t* sizes = playing_custom_url_ ? kMusicRingBytes : kRadioRingBytes;
         const size_t count = playing_custom_url_ ? std::size(kMusicRingBytes) : std::size(kRadioRingBytes);
+        if (reader->nas_file) {
+            const auto free = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+            for (size_t size = tab5_nas_prefetch::PreferredRing(free);
+                 size >= tab5_nas_prefetch::kRingBytes; size -= tab5_nas_prefetch::kRingStep) {
+                reader->ring =
+                    xStreamBufferCreateWithCaps(size, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (reader->ring)
+                    break;
+            }
+        }
         for (size_t i = 0; i < count && !reader->ring; ++i) {
             reader->ring = xStreamBufferCreateWithCaps(sizes[i], 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (reader->ring)
@@ -2150,7 +2534,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         // reader blocks in recv, so it does not spin the core; it only stops a
         // display or schedule slice from holding the socket unread.
         reader_running = xTaskCreatePinnedToCoreWithCaps(
-                             StreamReaderTask, "radio_reader", 6144, reader,
+                             StreamReaderTask, "radio_reader", segmented ? 16384 : 6144, reader,
                              tab5_playback::kPlaybackReaderPriority, &reader_task, 0,
                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
     }
@@ -2165,7 +2549,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
                 // Blocked in a socket read: unblock it like the stall watchdog does.
                 {
                     std::lock_guard<std::mutex> lock(g_stream_client_mutex);
-                    const int sock = esp_http_client_get_socket(client);
+                    const int sock = reader->reopening.load() ? -1 : esp_http_client_get_socket(client);
                     if (sock >= 0)
                         ::shutdown(sock, SHUT_RDWR);
                 }
@@ -2202,7 +2586,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         ESP_LOGE(TAG, "stream reader start failed");
         SetUi("Error", "No stream memory");
         stop_reader();
-        MP3FreeDecoder(decoder);
+        close_decoder(decoder);
         decoder = nullptr;
         safe_free(read_buffer);
         safe_free(pcm_buffer);
@@ -2223,7 +2607,25 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     bool stream_failed = false;
     bool stream_completed = false;
     const bool live_stream = !playing_custom_url_;
-    const tab5_playback::StreamBufferPlan buffer_plan = tab5_playback::BufferPlan(live_stream);
+    const bool prefetch_nas = reader->nas_file;
+    auto buffer_plan = tab5_playback::BufferPlan(live_stream);
+    if (segmented) {
+        buffer_plan.start_target = 96 * 1024;
+        buffer_plan.rebuffer_target = 80 * 1024;
+    }
+    int observed_kbps = 0;
+    if (prefetch_nas) {
+        buffer_plan.start_target = tab5_nas_prefetch::kStartBytes;
+        buffer_plan.start_minimum = tab5_nas_prefetch::kMinRunway;
+        buffer_plan.start_budget_us = tab5_nas_prefetch::kStartWaitUs;
+        buffer_plan.start_extend_us = 6000000;
+        buffer_plan.rebuffer_target = tab5_nas_prefetch::kResumeBytes;
+        buffer_plan.rebuffer_budget_us = 12000000;
+    }
+    if (prefetch_nas)
+        ESP_LOGI(TAG, "NAS prefetch ring=%u read=%u start=%u",
+                 unsigned(xStreamBufferSpacesAvailable(reader->ring)),
+                 unsigned(tab5_nas_prefetch::kReadBytes), unsigned(buffer_plan.start_target));
     bool filling = true;
     tab5_playback::FillKind fill_kind = tab5_playback::FillKind::Start;
     int64_t fill_started_us = esp_timer_get_time();
@@ -2280,6 +2682,9 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             diag.rcvbuf = audio_rcvbuf;
             diag.live = live_stream;
             diag.lan = using_lan;
+            diag.direct_live = direct_live;
+            diag.bitrate_kbps = observed_kbps;
+            diag.segmented = segmented;
             diag.event = event;
             char line[384];
             if (tab5_playback::FormatPlaybackDiag(line, sizeof(line), diag) > 0)
@@ -2292,11 +2697,31 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         const size_t have = ring_now + static_cast<size_t>(std::max(bytes_left, 0));
         tab5_playback::PublishPlaybackBuffer(have, true, decoded_frames > 0);
         const bool reader_alive = reader->state.load() == 0;
+        playback_reserve.Update(have, capacity, reader_alive);
         if (filling) {
-            const tab5_playback::FillConfig cfg =
-                tab5_playback::FillConfigFor(buffer_plan, fill_kind, capacity);
-            const auto action = tab5_playback::DecideFill(
-                cfg, {have, esp_timer_get_time() - fill_started_us, reader_alive, false});
+            auto cfg = tab5_playback::FillConfigFor(buffer_plan, fill_kind, capacity);
+            const int64_t now = esp_timer_get_time();
+            if (prefetch_nas) {
+                if (fill_kind == tab5_playback::FillKind::Start) {
+                    const auto start = tab5_nas_prefetch::StartFor(capacity, now - fill_started_us);
+                    cfg.target = start.bytes;
+                    cfg.budget_us = start.wait_us;
+                } else {
+                    cfg.target =
+                        tab5_nas_prefetch::Target(tab5_nas_prefetch::kResumeBytes, capacity);
+                }
+                cfg.minimum = std::min(cfg.minimum, cfg.target);
+                cfg.progressing_minimum = std::min(cfg.target, size_t{48 * 1024});
+            }
+            const int64_t last_payload = reader->last_payload_us.load(std::memory_order_relaxed);
+            const bool recent_payload = last_payload >= fill_started_us &&
+                                        now - last_payload <= (live_stream ? 6000000 : 1500000);
+            auto action = tab5_playback::DecideFill(
+                cfg, {have, now - fill_started_us, reader_alive, false, recent_payload});
+            if (prefetch_nas && reader_alive &&
+                action == tab5_playback::FillAction::ResumeBelowTarget &&
+                have < cfg.progressing_minimum)
+                action = tab5_playback::FillAction::RetrySource;
             if (action == tab5_playback::FillAction::Wait) {
                 vTaskDelay(pdMS_TO_TICKS(20));
                 continue;
@@ -2304,6 +2729,14 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             if (action == tab5_playback::FillAction::Cancelled)
                 break;
             const int64_t waited_ms = (esp_timer_get_time() - fill_started_us) / 1000;
+            if (action == tab5_playback::FillAction::RetrySource) {
+                log_playback("rebuffer_retry", static_cast<int>(waited_ms));
+                ESP_LOGW(TAG, "stream did not refill station=%s url_index=%d", station_name.c_str(),
+                         url_index);
+                SetUi("Reconnecting", live_stream ? "Live source stalled" : "Music network retry");
+                stream_failed = true;
+                break;
+            }
             log_playback(fill_kind == tab5_playback::FillKind::Start ? "start" : "rebuffer",
                          static_cast<int>(waited_ms));
             ESP_LOGI(TAG, "%s cushion %u/%u bytes in %lld ms station=%s",
@@ -2324,27 +2757,19 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             continue;
         }
 
-        if (read_ptr != read_buffer && bytes_left > 0) {
-            memmove(read_buffer, read_ptr, bytes_left);
-            read_ptr = read_buffer;
-        }
-        // Only use the smaller target before the first decoded frame.  The old
-        // `|| playing_custom_url_` condition accidentally kept every music URL
-        // at a 2 KB target for the entire song, turning normal network jitter
-        // directly into audible drop-outs.
+        // Compact only when refilling, including an exact end-of-buffer
+        // boundary. A short first burst must never block the control loop.
         const int steady_target = playing_custom_url_ ? kMusicReadTargetBytes : kRadioReadTargetBytes;
-        // On-demand songs start after 6 KB (about 0.4 s of 128 kbps audio); live radio keeps
-        // the larger first fill because its servers deliver in bursts.
-        const int initial_target = playing_custom_url_ ? 6 * 1024 : kInitialReadTargetBytes;
-        const int target_bytes = decoded_frames == 0 ? initial_target : steady_target;
+        const int target_bytes = decoded_frames == 0 ? kInitialReadTargetBytes : steady_target;
+        if (bytes_left < target_bytes)
+            tab5_mp3::Compact(read_buffer, read_ptr, bytes_left);
         while (bytes_left < target_bytes && bytes_left < kReadBufferSize && play_requested_ &&
                !stop_requested_ && !user_paused_ &&
                stream_generation == stream_generation_.load(std::memory_order_relaxed)) {
             // The network task fills the ring independently. Waiting for its
             // next burst while we already hold complete MP3 frames can drain
             // the small I2S DMA queue and make a healthy stream stutter.
-            const TickType_t refill_wait =
-                decoded_frames > 0 && bytes_left >= 2048 ? 0 : pdMS_TO_TICKS(20);
+            const TickType_t refill_wait = bytes_left >= 2048 ? 0 : pdMS_TO_TICKS(20);
             const size_t got = xStreamBufferReceive(reader->ring, read_buffer + bytes_left,
                                                     kReadBufferSize - bytes_left, refill_wait);
             if (got > 0) {
@@ -2370,10 +2795,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
                 break;
             }
             // Ring momentarily empty: decode what we have rather than wait for a full target.
-            if (decoded_frames > 0 && bytes_left >= 2048)
-                break;
-            if (ShouldYieldAudio())
-                break;
+            break;  // Recheck source deadlines and queued controls after each wait.
         }
         total_bytes = reader->total.load();
         if (stream_generation != stream_generation_.load(std::memory_order_relaxed) ||
@@ -2399,73 +2821,75 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             continue;
         }
 
-        int offset = MP3FindSyncWord(read_ptr, bytes_left);
-        if (offset < 0) {
-            ESP_LOGW(TAG, "mp3 sync not found station=%s url_index=%d bytes=%d", station_name.c_str(), url_index, bytes_left);
-            bytes_left = 0;
-            read_ptr = read_buffer;
-            SetUi("Buffering", "Finding sync");
-            continue;
-        }
-        read_ptr += offset;
-        bytes_left -= offset;
-
-        int mp3_err = MP3Decode(decoder, &read_ptr, &bytes_left, pcm_buffer, 0);
-        if (mp3_err == ERR_MP3_INDATA_UNDERFLOW || mp3_err == ERR_MP3_MAINDATA_UNDERFLOW) {
-            // A trailing partial frame of a finished download can never decode.
-            if (reader->state.load() == 1 && xStreamBufferIsEmpty(reader->ring) &&
-                bytes_left < 2048) {
-                bytes_left = 0;
-                read_ptr = read_buffer;
-            }
-            continue;
-        }
-        if (mp3_err != ERR_MP3_NONE) {
-            ++decode_errors;
-            ESP_LOGW(TAG, "mp3 decode failed station=%s url_index=%d err=%d count=%d", station_name.c_str(), url_index, mp3_err, decode_errors);
-            // Sustained INVALID_FRAMEHEADER on a live stream usually means the
-            // decoder state is already desynced. Recycle it before internal
-            // pointers go bad and FreeBuffers asserts.
-            if (decode_errors == 4) {
-                ESP_LOGW(TAG, "recycling mp3 decoder after repeated errors");
-                MP3FreeDecoder(decoder);
-                decoder = MP3InitDecoder();
-                if (!decoder) {
-                    ESP_LOGE(TAG, "decoder reinit failed");
-                    break;
-                }
-            }
-            if (decode_errors > 8) {
-                SetUi(playing_custom_url_ ? "Reconnecting" : "Reconnecting",
-                      playing_custom_url_ ? "Music decode retry" : "Decode errors");
+        const bool ended = reader->state.load() != 0 && xStreamBufferIsEmpty(reader->ring);
+        tab5_mp3::Frame frame;
+        if (segmented) {
+            // The worker already checked the full segment; a ring read may
+            // still end halfway through one ADTS frame.
+            const auto adts = tab5_live::Header(read_ptr, bytes_left);
+            if (!adts.bytes && bytes_left >= 7) {
                 stream_failed = true;
                 break;
             }
-            if (bytes_left > 0) {
-                ++read_ptr;
-                --bytes_left;
-            }
+            if (adts.bytes && adts.bytes <= bytes_left)
+                frame = {adts.bytes, 64000, adts.rate, 2};
+        } else
+            frame = framer.Find(read_ptr, bytes_left, ended);
+        if (framer.Lost() || (ended && !frame.bytes && !decoded_frames)) {
+            ESP_LOGW(TAG, "stream has no valid MP3 frames");
+            stream_failed = true;
+            break;
+        }
+        if (!frame.bytes) {
+            if (ended)
+                bytes_left = 0;  // Drop a truncated tail, never decode it.
             continue;
         }
-
-        decode_errors = 0;
-        MP3FrameInfo frame_info = {};
-        MP3GetLastFrameInfo(decoder, &frame_info);
-        if (resuming && decoder_received - uint64_t(bytes_left) <= skip_until)
-            continue;  // refill MP3 bit reservoir without replaying already heard frames
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
-        // The relay sends 96 kbps for songs and podcasts; live radio may come at 64 kbps,
-        // which already matches the qtfm sources. Both stay 44.1 kHz stereo.
-        if ((frame_info.bitrate != 96000 && frame_info.bitrate != 64000) ||
-            frame_info.samprate != 44100 || frame_info.nChans != 2) {
+        const bool format_ok =
+            direct_live ? frame.bitrate == 64000 && (frame.rate == 44100 || frame.rate == 48000)
+                        : (frame.bitrate == 96000 || frame.bitrate == 64000) && frame.rate == 44100;
+        if ((!segmented && !format_ok) || frame.channels != 2) {
             custom_url_fatal_error_ = playing_custom_url_;
             stream_failed = true;
             SetUi("Error", "Audio service format mismatch");
             break;
         }
 #endif
-        if (!WritePcm(pcm_buffer, frame_info.outputSamps, frame_info.nChans, frame_info.samprate,
-                      output_buffer, kPcmOutputMaxSamples, stream_generation)) {
+        esp_audio_dec_in_raw_t raw{.buffer = read_ptr, .len = static_cast<uint32_t>(frame.bytes)};
+        esp_audio_dec_out_frame_t pcm{.buffer = reinterpret_cast<uint8_t*>(pcm_buffer),
+                                      .len = static_cast<uint32_t>(pcm_capacity * sizeof(int16_t))};
+        esp_audio_dec_info_t info{};
+        const auto result = segmented ? esp_aac_dec_decode(decoder, &raw, &pcm, &info)
+                                      : esp_mp3_dec_decode(decoder, &raw, &pcm, &info);
+        if (segmented && frame.rate <= 24000 && info.sample_rate == unsigned(frame.rate * 2))
+            frame.rate *= 2;  // SBR output
+        observed_kbps = frame.bitrate / 1000;
+        // Advance by the validated frame length even when a ranged restart
+        // still needs earlier frames for the bit reservoir. Do not recycle
+        // decoder allocations inside the error path.
+        read_ptr += frame.bytes;
+        bytes_left -= frame.bytes;
+        if (result != ESP_AUDIO_ERR_OK || raw.consumed != unsigned(frame.bytes) ||
+            !pcm.decoded_size || pcm.decoded_size > size_t(pcm_capacity) * sizeof(int16_t) ||
+            pcm.decoded_size % (sizeof(int16_t) * frame.channels) || info.bits_per_sample != 16 ||
+            info.sample_rate != unsigned(frame.rate) || info.channel != frame.channels) {
+            if (++decode_errors >= 8) {
+                ESP_LOGW(TAG, "%s stream rejected err=%d consumed=%u pcm=%u",
+                         segmented ? "AAC" : "MP3", int(result), unsigned(raw.consumed),
+                         unsigned(pcm.decoded_size));
+                stream_failed = true;
+                break;
+            }
+            continue;
+        }
+        framer.Decoded();
+        decode_errors = 0;
+        if (resuming && decoder_received - uint64_t(bytes_left) <= skip_until)
+            continue;
+        const int samples = pcm.decoded_size / sizeof(int16_t);
+        if (!WritePcm(pcm_buffer, samples, frame.channels, frame.rate, output_buffer,
+                      kPcmOutputMaxSamples, stream_generation)) {
             stream_failed = true;
             SetUi("Reconnecting", "Audio output retry");
             break;
@@ -2477,8 +2901,8 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
 #if CONFIG_QDTECH_TAB5_NATIVE_UI
             {
                 std::lock_guard<std::mutex> lock(status_mutex_);
-                published_station_bitrate_ = frame_info.bitrate / 1000;
-                published_station_codec_ = "MP3";
+                published_station_bitrate_ = frame.bitrate / 1000;
+                published_station_codec_ = segmented ? "AAC" : "MP3";
             }
 #endif
             if (station_index_ >= 0 && station_index_ < static_cast<int>(last_success_url_.size())) {
@@ -2492,8 +2916,8 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
         ++decoded_frames;
         if (decoded_frames == 1 || decoded_frames % 64 == 0) {
             char detail[64];
-            snprintf(detail, sizeof(detail), "%d kbps %d Hz %u KB",
-                     frame_info.bitrate / 1000, frame_info.samprate, static_cast<unsigned>(total_bytes / 1024));
+            snprintf(detail, sizeof(detail), "%d kbps %d Hz %u KB", frame.bitrate / 1000,
+                     frame.rate, static_cast<unsigned>(total_bytes / 1024));
             SetUi("Playing", detail);
             if (decoded_frames == 1) {
                 ESP_LOGI(TAG, "timing: first audio frame %d ms after connect start",
@@ -2505,7 +2929,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
             ESP_LOGI(TAG,
                      "playing station=%s frames=%d rate=%d channels=%d total=%u KB "
                      "buffered=%d ring=%u interval_ms=%d",
-                     station_name.c_str(), decoded_frames, frame_info.samprate, frame_info.nChans,
+                     station_name.c_str(), decoded_frames, frame.rate, frame.channels,
                      static_cast<unsigned>(total_bytes / 1024), bytes_left,
                      static_cast<unsigned>(xStreamBufferBytesAvailable(reader->ring)), consumer_ms);
             log_playback("play", consumer_ms);
@@ -2516,7 +2940,7 @@ bool RadioService::PlayUrl(const std::string& url, int url_index, uint32_t strea
     tab5_playback::PublishPlaybackBuffer(0, false, false);
     const bool reader_stopped = stop_reader();
     if (decoder) {
-        MP3FreeDecoder(decoder);
+        close_decoder(decoder);
         decoder = nullptr;
     }
     safe_free(read_buffer);

@@ -29,6 +29,54 @@ inline std::string Escape(std::string_view text) {
     }
     return out;
 }
+enum class LocalFileRoute { None, Lan, Tunnel };
+
+// A resolved local96 file is already playable MP3 with Range support. Keep
+// the signed URL intact; wrapping it in stream96 makes the relay fetch itself.
+inline LocalFileRoute ResolvedLocalRoute(std::string_view inbox_url, std::string_view host,
+                                         std::string_view source) {
+    if (source.size() > 2048)
+        return LocalFileRoute::None;
+    auto token = std::string_view{};
+    auto origin = std::string_view{};
+    const auto inbox_path = inbox_url.find("/inbox/");
+    if (inbox_path != std::string_view::npos && inbox_url.rfind("https://", 0) == 0) {
+        origin = inbox_url.substr(0, inbox_path);
+        token = inbox_url.substr(inbox_path + 7);
+    }
+    const auto scheme = source.find("://");
+    if (scheme == std::string_view::npos ||
+        (source.substr(0, scheme) != "http" && source.substr(0, scheme) != "https"))
+        return LocalFileRoute::None;
+    const auto path_at = source.find('/', scheme + 3);
+    if (path_at == std::string_view::npos)
+        return LocalFileRoute::None;
+    const auto authority = source.substr(scheme + 3, path_at - scheme - 3);
+    auto path = source.substr(path_at);
+    path = path.substr(0, path.find_first_of("?#"));
+    LocalFileRoute route = LocalFileRoute::None;
+    if (!origin.empty() && !token.empty() && source.substr(0, path_at) == origin &&
+        path.rfind("/podcast/", 0) == 0) {
+        path.remove_prefix(9);
+        route = LocalFileRoute::Tunnel;
+    } else if (!host.empty() && authority == host && path.rfind("/tab5/podcast/", 0) == 0) {
+        path.remove_prefix(14);
+        route = LocalFileRoute::Lan;
+    } else {
+        return LocalFileRoute::None;
+    }
+    const auto sep = path.find('/');
+    if (sep == std::string_view::npos || sep == 0 ||
+        (!token.empty() && path.substr(0, sep) != token))
+        return LocalFileRoute::None;
+    path.remove_prefix(sep);
+    constexpr std::string_view prefix = "/local96/";
+    if (path.rfind(prefix, 0) != 0 || path.size() <= prefix.size() ||
+        path.find('/', prefix.size()) != std::string_view::npos)
+        return LocalFileRoute::None;
+    return route;
+}
+
 inline std::string RelayUrl(std::string_view inbox_url, std::string_view host,
                             std::string_view source, bool live) {
     if (source.empty() || source.size() > 2048 ||
